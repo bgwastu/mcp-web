@@ -87,18 +87,21 @@ impl Gemini {
         let _slot = tokio::time::timeout(Duration::from_secs(4), self.slots.acquire())
             .await
             .context("Gemini is busy")??;
-        let start = self.turn.fetch_add(1, Ordering::Relaxed);
-        let mut failure = "No available Google API keys".to_owned();
-        for offset in 0..self.keys.len() {
-            let key = &self.keys[start.wrapping_add(offset) % self.keys.len()];
-            let blocked = |key: &Key, scope: &str| {
-                key.cooldown
-                    .lock()
-                    .unwrap()
+        let available = |key: &Key| {
+            let cooldown = key.cooldown.lock().unwrap();
+            ["*", model].iter().all(|scope| {
+                cooldown
                     .get(scope)
-                    .is_some_and(|until| *until > Instant::now())
-            };
-            if blocked(key, "*") || blocked(key, model) {
+                    .is_none_or(|until| *until <= Instant::now())
+            })
+        };
+        let mut keys: Vec<_> = self.keys.iter().filter(|key| available(key)).collect();
+        ensure!(!keys.is_empty(), "No available keys for {model}");
+        let start = self.turn.fetch_add(1, Ordering::Relaxed) % keys.len();
+        keys.rotate_left(start);
+        let mut failure = format!("No available keys for {model}");
+        for key in keys {
+            if !available(key) {
                 continue;
             }
             let day = Utc::now()
