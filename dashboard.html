@@ -2,155 +2,139 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>mcp-web</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MCP Web</title>
 <style>
-  :root {
-    color-scheme: light dark;
-    --bg: #fff; --fg: #1c1d1f; --muted: #686b70; --line: #e3e4e6; --sunk: #f5f5f6;
-    --pass: #1a7f37; --fail: #c4291c;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #131416; --fg: #e4e5e7; --muted: #a1a4aa; --line: #2a2c30; --sunk: #1b1c1f;
-      --pass: #4ac26b; --fail: #f2705f;
-    }
-  }
+  :root { color-scheme: light dark; --bg: #fafaf8; --paper: #fff; --ink: #222522; --muted: #60665f; --line: #d7dbd4; --soft: #f0f2ed; --accent: #296047; --bad: #a93b31; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #181b19; --paper: #1e221f; --ink: #e5e9e2; --muted: #afb6ac; --line: #3b423c; --soft: #272c28; --accent: #95ccb0; --bad: #ffa9a1; } }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
-  main { max-width: 68rem; margin: auto; padding: 24px 20px 64px; }
-  header, .bar, form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-  header { padding-bottom: 16px; border-bottom: 1px solid var(--line); }
-  header button, .bar button { margin-left: auto; }
-  h1 { margin: 0 4px 0 0; font-size: 16px; }
-  h2 { margin: 0; font-size: 14px; }
-  section { margin-top: 24px; }
-  .muted, th, #auth-status, #history-status, #status { color: var(--muted); }
-  .pass { color: var(--pass); }
-  .fail { color: var(--fail); }
-  button, input { min-height: 32px; padding: 4px 8px; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
-  button { cursor: pointer; }
-  button:hover { background: var(--sunk); }
-  button:disabled { opacity: .5; cursor: default; }
-  .primary, [aria-pressed="true"] { color: var(--bg); background: var(--fg); border-color: var(--fg); }
-  .primary:hover, [aria-pressed="true"]:hover { background: var(--fg); opacity: .85; }
-  .link { color: var(--muted); border-color: transparent; }
-  :focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
-  input { min-width: 0; flex: 1; }
-  #auth { margin-top: 16px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 4px; }
-  #auth input { max-width: 24rem; }
-  #auth-status, #history-status { margin: 8px 0 0; }
-  #auth-status:empty, #history-status:empty, #status:empty { display: none; }
-  dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); margin: 8px 0 0; border-top: 1px solid var(--line); }
-  dt, dd { margin: 0; padding: 6px 0; border-bottom: 1px solid var(--line); }
-  dt { padding: 10px 20px 10px 0; color: var(--muted); }
-  dd { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
-  code, pre, #input { font: 12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
-  #runner { margin-top: 8px; }
-  .seg { display: inline-flex; }
-  .seg button:first-child { border-radius: 4px 0 0 4px; }
-  .seg button + button { border-radius: 0; margin-left: -1px; }
-  .seg button:last-child { border-radius: 0 4px 4px 0; }
-  #status { display: block; margin-top: 8px; }
-  table { border-collapse: collapse; width: 100%; margin-top: 8px; border-top: 1px solid var(--line); }
-  th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--line); }
-  th { font-size: 12px; font-weight: 500; }
-  th:first-child, td:first-child { padding-left: 0; }
-  th:last-child, td:last-child { text-align: right; padding-right: 0; }
-  .time, .state, .duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  body { margin: 0; color: var(--ink); background: var(--bg); font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 66rem; margin: auto; padding: 34px clamp(16px,4vw,48px) 72px; }
+  header, .bar, .actions, nav, .controls, .allowance { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  header, .bar { justify-content: space-between; }
+  header { padding-bottom: 16px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 17px; letter-spacing: -.035em; }
+  h2 { font-size: 19px; letter-spacing: -.035em; font-weight: 620; }
+  nav { gap: 24px; border-bottom: 1px solid var(--line); }
+  nav a { padding: 8px 0; border-bottom: 2px solid transparent; margin-bottom: -1px; color: var(--muted); text-decoration: none; }
+  nav a[aria-current] { border-color: var(--ink); color: var(--ink); font-weight: 600; }
+  section { margin-top: 28px; }
+  button, select, input { font: inherit; color: inherit; min-height: 34px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--paper); }
+  input { min-width: 0; }
+  button, select, summary { cursor: pointer; }
+  button:hover, summary:hover { background: var(--soft); }
+  button:disabled { opacity: .45; cursor: default; }
+  .primary, .seg [aria-pressed=true] { color: var(--bg); background: var(--ink); border-color: var(--ink); }
+  .link { border-color: transparent; background: transparent; color: var(--muted); }
+  a { color: var(--accent); text-underline-offset: 3px; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .allowance { margin: 18px 0 22px; gap: 10px; align-items: baseline; }
+  #allowance { font-size: clamp(30px,5vw,44px); line-height: 1; letter-spacing: -.055em; font-weight: 600; }
+  .allowance a, .actions, .muted, .note, th, caption { color: var(--muted); font-size: 13px; }
+  .note:not(:empty) { margin-top: 10px; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 500; white-space: nowrap; }
+  .num { text-align: right; }
+  table :is(th,td):last-child { padding-right: 0; }
+  .project { overflow-wrap: anywhere; }
+  .subhead { margin: 30px 0 6px; }
+  #spend:not([hidden]) { font-size: 14px; margin-top: 8px; }
+  code, pre, .mono { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+  pre { max-height: 28rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; padding: 12px; background: var(--soft); border-radius: 5px; }
+  .pass { color: var(--accent); } .fail { color: var(--bad); }
+  .time, .state, .duration { white-space: nowrap; }
   .target { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .detail td { text-align: left; padding-bottom: 12px; }
-  .detail strong { display: block; margin-top: 8px; font-size: 12px; }
-  pre { margin: 6px 0 0; max-height: 26rem; overflow: auto; white-space: pre-wrap; padding: 10px 12px; background: var(--sunk); border: 1px solid var(--line); border-radius: 4px; }
-  #prompt { flex-basis: 100%; }
-  .usage-controls { margin-left: auto; display: flex; align-items: center; gap: 8px; }
-  select { padding: 5px 8px; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
-  .table-scroll { overflow-x: auto; }
-  #key-table { min-width: 580px; font-variant-numeric: tabular-nums; }
-  #keys td { vertical-align: top; white-space: pre-line; }
-  #keys td div { color: var(--muted); font-size: 12px; margin-top: 3px; }
-  #spend { font-size: 22px; margin: 10px 0 0; }
-  #usage-note { margin: 8px 0; }
-  #more { margin-top: 10px; }
-  @media (max-width: 520px) {
-    main { padding-inline: 14px; }
-    #runner .seg { flex-basis: 100%; }
-    th, td { padding-inline: 4px; }
-    .duration { display: none; }
+  .detail td { padding: 14px 0; }
+  .detail strong { font-size: 13px; }
+  #requests .link { padding: 0 3px; min-height: 24px; }
+  .footer { margin-top: 12px; }
+  #auth { margin-bottom: 20px; }
+  #auth input { width: min(100%,22rem); }
+  dl { margin: 12px 0; }
+  .connection-row { padding: 10px 0; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: 6rem minmax(0,1fr) auto; align-items: baseline; gap: 10px; }
+  dt { color: var(--muted); } dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .seg { display: inline-flex; gap: 4px; }
+  #runner { margin: 12px 0; display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px; }
+  #runner .seg, #prompt { grid-column: 1 / -1; }
+  #status { display: block; }
+  @media (max-width: 580px) {
+    main { padding-top: 16px; } nav { justify-content: space-between; gap: 8px; }
+    th, td { font-size: 13px; padding-right: 8px; }
+    th { white-space: normal; } .duration { display: none; }
+    .connection-row { grid-template-columns: 4rem minmax(0,1fr) auto; gap: 6px; }
+    .allowance { row-gap: 4px; } .allowance a { flex-basis: 100%; }
+    .actions, .controls { gap: 6px; }
+    #usage table, #usage tbody { display: block; }
+    #usage thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+    #usage tr { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px 12px; padding: 11px 0; border-bottom: 1px solid var(--line); }
+    #usage td { border: 0; padding: 0; text-align: left; }
+    #projects .project, #keys .project { grid-column: 1 / -1; }
+    #usage .num::before { content: attr(data-label); display: block; color: var(--muted); font: 12px/1.35 system-ui,sans-serif; margin-bottom: 3px; }
+    #keys .mono { grid-column: 1 / 3; } #keys .key-status { grid-column: 3; grid-row: 1; text-align: right; }
+    #keys .project { color: var(--muted); }
   }
 </style>
 </head>
 <body>
 <main>
-  <header>
-    <h1>mcp-web</h1>
-    <button id="forget" class="link" hidden>Forget token</button>
-  </header>
-
-  <form id="auth">
-    <label for="token">Bearer token</label>
-    <input id="token" type="password" autocomplete="off" spellcheck="false" required>
-    <button id="save" class="primary">Save</button>
-  </form>
-  <p id="auth-status" role="status"></p>
-
-  <section aria-labelledby="connect">
-    <h2 id="connect">Connect</h2>
-    <dl>
-      <dt>Endpoint</dt>
-      <dd><code id="endpoint"></code><button data-copy="endpoint" class="link" aria-label="Copy endpoint">Copy</button></dd>
-      <dt>API key</dt><dd><code aria-label="Hidden API key">••••••••</code><button data-copy="key" class="link" disabled>Copy key</button></dd>
-      <dt>Client JSON</dt><dd><details><summary>View configuration</summary><pre id="config"></pre></details>
-        <button data-copy="json" class="link" disabled>Copy JSON</button></dd>
-    </dl>
-  </section>
-
-  <section aria-labelledby="test">
-    <h2 id="test">Try a tool</h2>
-    <form id="runner">
-      <div class="seg" role="group" aria-label="Tool">
-        <button type="button" data-tool="fetch" aria-pressed="true">Fetch</button>
-        <button type="button" data-tool="search" aria-pressed="false">Search</button>
-      </div>
-      <input id="input" aria-label="Public URL" placeholder="https://example.com" required spellcheck="false" autocomplete="off">
-      <button id="run" class="primary">Run tool</button>
-      <input id="prompt" aria-label="Fetch prompt (optional)" placeholder="Optional prompt, e.g. extract the supported versions and their release dates" maxlength="2000">
-    </form>
-    <output id="status" role="status"></output>
-    <pre id="result" hidden></pre>
-  </section>
+  <header><h1>MCP Web</h1><button id="forget" class="link" hidden>Sign out</button></header>
+  <nav aria-label="Dashboard" hidden>
+    <a href="#usage">Usage</a><a href="#history">Requests</a><a href="#tools">Tools</a><a href="#connect">Connect</a>
+  </nav>
 
   <section id="usage" aria-labelledby="usage-heading" hidden>
     <div class="bar">
-      <h2 id="usage-heading">Gemini projects and keys</h2>
-      <div class="usage-controls">
-        <label for="period">Period</label>
-        <select id="period"><option value="month">This month</option><option value="all">All time</option></select>
-        <button id="usage-refresh" type="button">Refresh</button>
-      </div>
+      <h2 id="usage-heading">Search grounding</h2>
+      <div class="actions"><a href="https://aistudio.google.com/spend" target="_blank" rel="noreferrer">Spending</a><button id="usage-refresh">Refresh</button></div>
     </div>
-    <p id="spend" aria-live="polite" hidden></p>
-    <a href="https://aistudio.google.com/spend" target="_blank" rel="noreferrer">Open spending in Google AI Studio</a>
-    <div class="table-scroll"><table id="key-table">
-      <thead><tr><th>Project and keys</th><th>Daily grounding quota</th><th>Last checked</th><th id="cost-heading" hidden>Billed cost</th></tr></thead>
+    <p class="allowance" id="pricing" hidden><strong id="allowance"></strong> free queries / month <a id="pricing-source" target="_blank" rel="noreferrer">Gemini 3+ paid pricing</a></p>
+    <div class="scroll"><table aria-label="Project grounding usage">
+      <thead><tr><th>Project</th><th class="num">Queries this month</th><th class="num">Grounded requests today</th><th class="num">Checked</th><th class="num" id="cost-heading" hidden>Billed cost</th></tr></thead>
+      <tbody id="projects"></tbody>
+    </table></div>
+    <p class="note" id="usage-note" role="status"></p>
+    <div class="bar subhead"><h2>API keys</h2><select id="period" aria-label="Key activity and spending period"><option value="month">This month</option><option value="all">All time</option></select></div>
+    <div class="scroll"><table aria-label="Key activity">
+      <thead><tr><th>Key ID</th><th>Project</th><th>Status</th><th class="num">Searches</th><th class="num">Prompted fetches</th></tr></thead>
       <tbody id="keys"></tbody>
     </table></div>
-    <p id="usage-note" class="muted" role="status"></p>
+    <p id="spend" aria-live="polite" hidden></p>
   </section>
 
   <section id="history" aria-labelledby="history-heading" hidden>
-    <div class="bar">
-      <h2 id="history-heading">Request history</h2>
-      <span class="muted">Last 7 days</span>
-      <button id="refresh" class="link">Refresh</button>
-    </div>
-    <p id="history-status" role="status"></p>
+    <div class="bar"><h2 id="history-heading">Requests</h2><div class="actions">Last 7 days <button id="refresh">Refresh</button></div></div>
+    <p id="history-status" class="note" role="status"></p>
     <table id="requests" hidden>
-      <thead><tr><th>Time</th><th>Tool</th><th>Target</th><th>Result</th><th class="duration">Duration</th><th>Details</th></tr></thead>
-      <tbody id="entries"></tbody>
+      <thead><tr><th>Time</th><th>Tool</th><th>Input</th><th>Result</th><th class="duration">Duration</th><th aria-label="Details"></th></tr></thead><tbody id="entries"></tbody>
     </table>
-    <button id="more" hidden>Load older</button> <button id="clear" hidden>Clear all logs</button>
+    <div class="controls footer"><button id="more" hidden>Load older</button><button id="clear" hidden>Clear logs</button></div>
+  </section>
+
+  <section id="tools" aria-labelledby="tools-heading" hidden>
+    <h2 id="tools-heading">Tools</h2>
+    <form id="runner">
+      <div class="seg" role="group" aria-label="Tool"><button type="button" data-tool="fetch" aria-pressed="true">Fetch</button><button type="button" data-tool="search" aria-pressed="false">Search</button></div>
+      <input id="input" aria-label="Public URL" placeholder="https://example.com" required spellcheck="false" autocomplete="off"><button id="run" class="primary">Run</button>
+      <input id="prompt" aria-label="Fetch prompt" placeholder="Prompt (optional)" maxlength="2000">
+    </form>
+    <output id="status" class="note" role="status"></output><pre id="result" hidden></pre>
+  </section>
+
+  <section id="connect" aria-labelledby="connect-heading">
+    <form id="auth" class="controls">
+      <label for="token">Bearer token</label><input id="token" type="password" autocomplete="off" spellcheck="false" required><button id="save" class="primary">Sign in</button>
+    </form>
+    <p id="auth-status" class="note" role="status"></p>
+    <h2 id="connect-heading">Connection</h2>
+    <dl>
+      <div class="connection-row"><dt>Endpoint</dt><dd><code id="endpoint"></code></dd><dd><button data-copy="endpoint" aria-label="Copy endpoint">Copy</button></dd></div>
+      <div class="connection-row"><dt>API key</dt><dd><code aria-label="Hidden API key">••••••••</code></dd><dd><button data-copy="key" aria-label="Copy API key" disabled>Copy</button></dd></div>
+      <div class="connection-row"><dt>Client JSON</dt><dd><details><summary>Preview</summary><pre id="config"></pre></details></dd><dd><button data-copy="json" aria-label="Copy client JSON" disabled>Copy</button></dd></div>
+    </dl>
   </section>
 </main>
 
@@ -167,6 +151,20 @@
   let token = "";
   let nextPage = null;
   let tool = "fetch";
+
+  const nav = document.querySelector("nav");
+  function showPanel() {
+    const panels = ["usage", "history", "tools", "connect"];
+    const hash = location.hash.slice(1);
+    const active = !token ? "connect" : panels.includes(hash) ? hash : "usage";
+    nav.hidden = !token;
+    for (const id of panels) $(id).hidden = id !== active;
+    for (const link of nav.querySelectorAll("a")) {
+      if (link.hash === "#" + active) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+  }
+  window.addEventListener("hashchange", showPanel);
 
   $("endpoint").textContent = endpoint;
   const config = key => JSON.stringify({ mcpServers: { "mcp-web": { type: "http", url: endpoint,
@@ -204,9 +202,12 @@
     $("auth").hidden = false;
     $("auth-status").textContent = message;
     $("keys").replaceChildren();
+    $("projects").replaceChildren();
+    $("pricing").hidden = true;
     $("cost-heading").hidden = $("spend").hidden = true;
     $("spend").textContent = $("usage-note").textContent = "";
-    $("forget").hidden = $("usage").hidden = $("history").hidden = $("result").hidden = true;
+    $("forget").hidden = $("result").hidden = true;
+    showPanel();
     $("token").value = $("status").textContent = $("result").textContent = "";
     $("save").disabled = $("run").disabled = $("refresh").disabled = $("more").disabled = $("clear").disabled = false;
     $("entries").replaceChildren();
@@ -222,7 +223,7 @@
     if (!candidate) return;
     const { signal } = auth;
     $("save").disabled = true;
-    $("auth-status").textContent = "Validating token…";
+    $("auth-status").textContent = "Signing in…";
     try {
       const page = await (await request("/history", candidate, { signal })).json();
       if (signal.aborted) return;
@@ -231,7 +232,8 @@
       for (const button of copyButtons) button.disabled = false;
       $("auth").hidden = true;
       $("auth-status").textContent = "";
-      $("forget").hidden = $("usage").hidden = $("history").hidden = false;
+      $("forget").hidden = false;
+      showPanel();
       renderHistory(page);
       refreshUsage();
     } catch (error) {
@@ -278,7 +280,7 @@
     nextPage = page.next;
     $("more").hidden = nextPage === null;
     $("clear").hidden = $("requests").hidden = !$("entries").rows.length;
-    $("history-status").textContent = $("requests").hidden ? "No requests in the last 7 days." : "";
+    $("history-status").textContent = $("requests").hidden ? "No requests." : "";
   }
 
   async function viewEntry(row, button, id) {
@@ -336,8 +338,76 @@
   $("refresh").onclick = () => refreshHistory(null);
   $("more").onclick = () => refreshHistory(nextPage);
   $("clear").onclick = () => {
-    if (confirm("Permanently delete all request logs, including saved inputs and responses?")) refreshHistory(null, true);
+    if (confirm("Delete all request logs, inputs and responses?")) refreshHistory(null, true);
   };
+
+  const count = new Intl.NumberFormat();
+  const quantity = n => Number.isSafeInteger(n) ? count.format(n) : "—";
+
+  function renderUsage(data, projects, reports) {
+    const price = data.grounding_pricing;
+    $("pricing").hidden = !price;
+    if (price) {
+      $("allowance").textContent = quantity(price.free_queries_per_month);
+      $("pricing-source").href = price.source;
+    }
+    const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style: "currency", currency}).format(amount);
+    const billing = data.billing_configured;
+    $("cost-heading").hidden = $("spend").hidden = !billing;
+    $("cost-heading").textContent = data.period === "all" ? "Billed all time" : "Billed this month";
+    const notes = new Set();
+    $("projects").replaceChildren();
+    for (const project of projects) {
+      const report = reports.get(project);
+      const row = $("projects").insertRow();
+      const name = row.insertCell();
+      name.className = "project";
+      if (project) {
+        const link = document.createElement("a");
+        link.href = "https://console.cloud.google.com/apis/api/generativelanguage.googleapis.com/quotas?" + new URLSearchParams({project});
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        link.textContent = project;
+        name.append(link);
+      } else {
+        name.textContent = "Unassigned";
+        notes.add("Set the project ID for unassigned keys to see usage.");
+      }
+      const daily = (report?.daily || []).filter(q => q.scope === "project");
+      const requests = daily.map(q => {
+        const region = daily.length > 1 ? q.resource.location + " " : "";
+        return region + quantity(q.used) + (q.limit == null ? "" : " / " + quantity(q.limit));
+      });
+      const values = [quantity(report?.monthly_search_queries?.used), requests.join(", ") || "—", report?.end ? date.format(new Date(report.end)) : "—"];
+      if (billing) values.push(report?.spend ? money(report.spend) : "—");
+      for (const value of values) {
+        const cell = row.insertCell();
+        cell.className = "num";
+        cell.dataset.label = row.closest("table").tHead.rows[0].cells[cell.cellIndex].textContent;
+        cell.textContent = value;
+      }
+      if (report?.quota_error) notes.add(report.quota_error + ".");
+      else if (project && data.reporting_connected && report?.monthly_search_queries?.used == null) notes.add("Monthly query usage unavailable for " + project + ".");
+      if (billing && report?.billing_error) notes.add(report.billing_error + ".");
+    }
+    if (!data.reporting_connected) notes.add("Connect Cloud Monitoring to see project usage.");
+    $("keys").replaceChildren();
+    for (const k of data.keys) {
+      const row = $("keys").insertRow();
+      for (const [value, cls] of [[k.key_id, "mono"], [k.project || "—", "project"], [k.status, "key-status " + (k.status === "Valid" ? "pass" : k.status === "Invalid" || k.status === "Access denied" ? "fail" : "")], [quantity(k.searches), "num"], [quantity(k.extractions), "num"]]) {
+        const cell = row.insertCell();
+        cell.className = cls;
+        if (cls === "num") cell.dataset.label = row.closest("table").tHead.rows[0].cells[cell.cellIndex].textContent;
+        cell.textContent = value;
+      }
+    }
+    if (billing) {
+      const costs = projects.map(p => reports.get(p)?.spend);
+      const complete = costs.length && costs.every(s => s && s.currency === costs[0]?.currency);
+      $("spend").textContent = complete ? "Total billed " + money({currency:costs[0].currency, amount:costs.reduce((n,s) => n+s.amount,0)}) : "Total billed unavailable";
+    }
+    $("usage-note").textContent = [...notes].join(" ");
+  }
 
   let usageRevision = 0;
   async function refreshUsage() {
@@ -345,70 +415,26 @@
     const { signal } = auth;
     const period = $("period").value;
     const current = () => !signal.aborted && revision === usageRevision;
-    $("usage-note").textContent = "Loading usage…";
+    $("usage-note").textContent = "Loading…";
     try {
       const data = await (await request("/usage?period=" + period, token, { signal })).json();
       if (!current()) return;
-      const groups = new Map();
-      for (const key of data.keys) {
-        if (!groups.has(key.project)) groups.set(key.project, []);
-        groups.get(key.project).push(key);
-      }
-      const projects = [...groups.keys()].filter(p => groups.get(p).some(k => k.active));
-      const reports = new Map(await Promise.all(projects.filter(p => p && data.reporting_connected).map(async p => {
+      const projects = [...new Set(data.keys.filter(k => k.active).map(k => k.project))];
+      const reports = await Promise.all(projects.filter(p => p && data.reporting_connected).map(async project => {
         try {
-          const report = await request("/usage?" + new URLSearchParams({ source: "google", project: p, period }), token, { signal });
-          return [p, await report.json()];
-        } catch { return [p, null]; }
-      })));
-      if (!current()) return;
-      const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style: "currency", currency}).format(amount);
-      $("cost-heading").hidden = $("spend").hidden = !data.billing_configured;
-      const costs = projects.map(p => reports.get(p)?.spend);
-      const complete = costs.length && costs.every(s => s && s.currency === costs[0]?.currency);
-      $("spend").textContent = complete ? "Billed total " + money({currency:costs[0].currency, amount:costs.reduce((n,s) => n+s.amount,0)}) : "Billed total unavailable";
-      const rows = document.createDocumentFragment();
-      const notes = new Set();
-      for (const [project, keys] of groups) {
-        const row = document.createElement("tr");
-        const cell = row.insertCell();
-        const heading = document.createElement("strong");
-        heading.textContent = project || "Unassigned keys";
-        cell.append(heading);
-        for (const k of keys) {
-          const line = document.createElement("div");
-          line.textContent = [k.key_id, k.status, k.searches + " searches", k.extractions + " prompted fetches"].join(" · ");
-          cell.append(line);
+          const url = "/usage?" + new URLSearchParams({source: "google", project, period});
+          return [project, await (await request(url, token, { signal })).json()];
+        } catch (error) {
+          if (error.status === 401) throw error;
+          return [project, null];
         }
-        const report = reports.get(project);
-        const daily = report?.daily?.map(q => {
-          const scope = q.scope === "project" ? "Project" : q.labels?.model || "Model";
-          const left = q.unlimited ? "No cap reported" : q.remaining == null ? "Limit unavailable" : q.remaining.toLocaleString() + " of " + q.limit.toLocaleString() + " left";
-          return scope + " · " + q.used.toLocaleString() + " used · " + left;
-        });
-        const quota = row.insertCell();
-        quota.textContent = daily?.length ? daily.join("\n") : report?.quota_error || (report?.end ? "No daily quota reported" : "Unavailable");
-        if (project) {
-          const link = document.createElement("a");
-          link.href = "https://console.cloud.google.com/apis/api/generativelanguage.googleapis.com/quotas?" + new URLSearchParams({project});
-          link.textContent = "View all Google quotas";
-          link.target = "_blank";
-          link.rel = "noreferrer";
-          quota.append(document.createElement("br"), link);
-        }
-        row.insertCell().textContent = report?.end ? date.format(new Date(report.end)) : "—";
-        if (data.billing_configured) row.insertCell().textContent = report?.spend ? money(report.spend) : "Unavailable";
-        if (data.billing_configured && report?.billing_error) notes.add(report.billing_error + ".");
-        rows.append(row);
-      }
-      $("keys").replaceChildren(rows);
-      if (!data.reporting_connected) notes.add("Add the read-only service account to see grounding quota.");
-      if (groups.has("")) notes.add("Set each unassigned key’s project ID in GEMINI_API_KEY to see its quota.");
-      $("usage-note").textContent = [...notes].join(" ");
+      }));
+      if (current()) renderUsage(data, projects, new Map(reports));
     } catch (error) {
       if (!current()) return;
+      $("projects").replaceChildren();
       $("keys").replaceChildren();
-      $("spend").textContent = "";
+      $("spend").hidden = true;
       if (error.status === 401) forget(error.message);
       else $("usage-note").textContent = "Usage unavailable. " + error.message;
     }
@@ -422,7 +448,7 @@
       for (const option of document.querySelectorAll("[data-tool]"))
         option.setAttribute("aria-pressed", String(option === button));
       $("input").setAttribute("aria-label", { fetch: "Public URL", search: "Search query" }[tool]);
-      $("input").placeholder = { fetch: "https://example.com", search: "How do Docker health checks work?" }[tool];
+      $("input").placeholder = { fetch: "https://example.com", search: "Search query" }[tool];
     };
   }
 

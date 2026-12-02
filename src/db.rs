@@ -1,6 +1,6 @@
 use crate::gemini::{Key, list};
 use anyhow::Result;
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono::Utc;
 use chrono_tz::America::Los_Angeles;
 use serde_json::{Value, json};
 use sqlx::{
@@ -43,14 +43,6 @@ pub async fn open(dir: &Path) -> Result<SqlitePool> {
 }
 fn cutoff() -> i64 {
     Utc::now().timestamp_millis() - 7 * 86_400_000
-}
-pub fn start_of_day() -> DateTime<Utc> {
-    let now = Utc::now().with_timezone(&Los_Angeles);
-    Los_Angeles
-        .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
-        .single()
-        .unwrap()
-        .to_utc()
 }
 pub async fn record(
     db: &SqlitePool,

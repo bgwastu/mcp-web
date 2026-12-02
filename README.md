@@ -20,7 +20,7 @@ The app image is `ghcr.io/bgwastu/mcp-web:latest` for Linux amd64 and arm64. To 
 
 Set `GEMINI_API_KEY` to one key or a comma-separated list. MCP Web shares requests across available keys. Prompted fetches try Gemma first, then Flash-Lite.
 
-The dashboard shows key health and calls. Keys in the same Google project share one grounding quota. Open **Spending in Google AI Studio** for billed usage.
+The dashboard shows key health and calls. Keys in the same Google project share one grounding quota. Open **Spending** for billed usage in Google AI Studio.
 
 <details>
 <summary>Show remaining grounding quota</summary>
@@ -29,7 +29,7 @@ The dashboard shows key health and calls. Keys in the same Google project share 
 2. In each Gemini project, [enable Cloud Monitoring](https://console.cloud.google.com/apis/library/monitoring.googleapis.com) and [grant that account Monitoring Viewer](https://console.cloud.google.com/iam-admin/iam). Use the same service account email even if another Google account owns the project.
 3. Label the keys with their owning project IDs, for example `GEMINI_API_KEY=project-a:key1,project-a:key2,project-b:key3`, and run `docker compose up -d --force-recreate mcp-web camofox`.
 
-Open or refresh the dashboard to see how many grounding requests Google recorded today. **No cap reported** means Google lists that quota as unlimited. **View all Google quotas** opens the project’s other limits, including model-specific caps.
+Google includes 5,000 search queries per month on the Gemini 3+ paid plan. The dashboard shows the published allowance alongside each project’s measured monthly queries and daily grounded requests. A single request can run several queries. Google Cloud Monitoring reports project usage, while Google Billing determines which queries are free. [Google Search grounding pricing](https://ai.google.dev/gemini-api/docs/google-search#pricing)
 
 </details>
 
