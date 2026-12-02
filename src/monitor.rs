@@ -63,45 +63,6 @@ impl Monitor {
         self.billing_table.is_some()
     }
 
-    pub async fn billing_projects(&self, http: &Client) -> Result<Vec<String>> {
-        let account = self
-            .billing_account
-            .as_deref()
-            .context("Use a standard Cloud Billing export table name")?;
-        let token = self
-            .provider
-            .token(&["https://www.googleapis.com/auth/cloud-platform"])
-            .await?;
-        let url =
-            format!("https://cloudbilling.googleapis.com/v1/billingAccounts/{account}/projects");
-        let mut cursor = String::new();
-        let mut projects = Vec::new();
-        loop {
-            let mut request = http
-                .get(&url)
-                .bearer_auth(token.as_str())
-                .query(&[("pageSize", "100")]);
-            if !cursor.is_empty() {
-                request = request.query(&[("pageToken", cursor.as_str())]);
-            }
-            let page: Value = request.send().await?.error_for_status()?.json().await?;
-            projects.extend(
-                list(&page["projectBillingInfo"])
-                    .iter()
-                    .filter_map(|item| item["projectId"].as_str())
-                    .map(str::to_owned),
-            );
-            cursor = page["nextPageToken"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            if cursor.is_empty() {
-                break;
-            }
-        }
-        Ok(projects)
-    }
-
     async fn billing_currency(&self, http: &Client) -> Result<String> {
         let account = self
             .billing_account

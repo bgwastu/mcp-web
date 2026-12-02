@@ -13,7 +13,6 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use futures_util::StreamExt;
 use gemini::{Answer, Gemini};
 use moka::future::Cache;
 use monitor::Monitor;
@@ -55,39 +54,40 @@ struct App {
 }
 impl App {
     async fn grounding_remaining(&self) -> Result<Option<i64>> {
-        let projects: std::collections::BTreeSet<_> = self
-            .gemini
-            .keys
-            .iter()
-            .map(|key| key.project.as_str())
-            .collect();
-        if projects.len() == 1 && projects.contains("") {
+        let project = self.gemini.key.project.as_str();
+        if project.is_empty() {
             return Ok(None);
         }
-        ensure!(
-            !projects.contains(""),
-            "Assign a project to every Gemini key to check grounding usage"
-        );
         let monitor = self
             .monitor
             .as_ref()
             .context("Search and fetch paused until Cloud Monitoring is connected")?;
         let (_, month, end) = Monitor::window();
-        self.quota_sync.try_get_with(month.clone(), async {
-            let readings = futures_util::future::try_join_all(projects.into_iter().map(|project| {
-                let read = monitor.monthly(&self.http, project, &month, &end);
-                async move { Ok::<_, anyhow::Error>((project, read.await?)) }
-            })).await?;
-            let mut tx = self.db.begin().await?;
-            for (project, used) in readings {
-                sqlx::query("INSERT INTO monthly_grounding(month,project,reported) VALUES(?,?,?)
-                    ON CONFLICT(month,project) DO UPDATE SET reported=max(reported,excluded.reported)")
-                    .bind(&month).bind(project).bind(used).execute(&mut *tx).await?;
-            }
-            tx.commit().await?;
-            Ok::<_, anyhow::Error>(())
-        }).await.map_err(|e| anyhow::anyhow!("Search and fetch paused: cannot verify monthly grounding usage ({e})"))?;
-        Ok(Some(db::grounding_remaining(&self.db, &month).await?))
+        self.quota_sync
+            .try_get_with(month.clone(), async {
+                let used = monitor.monthly(&self.http, project, &month, &end).await?;
+                let mut tx = self.db.begin().await?;
+                sqlx::query(
+                    "INSERT INTO monthly_grounding(month,project,reported) VALUES(?,?,?)
+                ON CONFLICT(month,project) DO UPDATE SET reported=max(reported,excluded.reported)",
+                )
+                .bind(&month)
+                .bind(project)
+                .bind(used)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Search and fetch paused: cannot verify monthly grounding usage ({e})"
+                )
+            })?;
+        Ok(Some(
+            db::grounding_remaining(&self.db, &month, project).await?,
+        ))
     }
 
     async fn check_grounding(&self) -> Result<()> {
@@ -289,7 +289,7 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     match q.source.as_deref().unwrap_or("local") {
-        "local" => match db::usage(&app.db, &app.gemini.keys, all_time).await {
+        "local" => match db::usage(&app.db, &app.gemini.key, all_time).await {
             Ok(mut v) => {
                 match app.grounding_remaining().await {
                     Ok(remaining) => v["server_queries_left"] = json!(remaining),
@@ -300,24 +300,13 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
                     json!(app.monitor.as_ref().is_some_and(Monitor::has_billing));
                 v["grounding_pricing"] = json!({"plan":"Gemini 3+ paid tier","free_queries_per_month":monitor::FREE_SEARCH_QUERIES_PER_MONTH,"source":"https://ai.google.dev/gemini-api/docs/google-search#pricing"});
                 let shared = &app;
-                let checks = futures_util::stream::iter(0..app.gemini.keys.len())
-                    .map(|i| async move {
-                        let app = shared;
-                        let key = &app.gemini.keys[i];
-                        let status = app
+                let key = &shared.gemini.key;
+                if let Some(row) = v["keys"].as_array_mut().and_then(|keys| keys.first_mut()) {
+                    row["status"] = json!(
+                        shared
                             .key_checks
-                            .get_with(key.id.clone(), Gemini::check_key(&app.http, key))
-                            .await;
-                        (key.id.as_str(), status)
-                    })
-                    .buffer_unordered(8)
-                    .collect::<std::collections::HashMap<_, _>>()
-                    .await;
-                for key in v["keys"].as_array_mut().into_iter().flatten() {
-                    key["status"] = json!(
-                        checks
-                            .get(key["key_id"].as_str().unwrap_or(""))
-                            .unwrap_or(&"Inactive")
+                            .get_with(key.id.clone(), Gemini::check_key(&shared.http, key))
+                            .await
                     );
                 }
                 Json(v).into_response()
@@ -338,9 +327,9 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
             let project = q
                 .project
                 .as_deref()
-                .or_else(|| app.gemini.keys.first().map(|k| k.project.as_str()))
+                .or(Some(app.gemini.key.project.as_str()))
                 .unwrap_or("");
-            if project.is_empty() || !app.gemini.keys.iter().any(|k| k.project == project) {
+            if project.is_empty() || app.gemini.key.project != project {
                 return StatusCode::BAD_REQUEST.into_response();
             }
             Json(
@@ -357,26 +346,10 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
             if !monitor.has_billing() {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            let projects = match monitor.billing_projects(&app.http).await {
-                Ok(projects) => projects,
-                Err(error) => {
-                    eprintln!("billing project list: {error:#}");
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({"error":"Billing projects unavailable"})),
-                    )
-                        .into_response();
-                }
-            };
-            let mut projects: std::collections::BTreeSet<String> = projects.into_iter().collect();
-            projects.extend(
-                app.gemini
-                    .keys
-                    .iter()
-                    .map(|key| key.project.clone())
-                    .filter(|project| !project.is_empty()),
-            );
-            let projects = projects.into_iter().collect::<Vec<_>>();
+            let projects = [app.gemini.key.project.clone()];
+            if projects[0].is_empty() {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             let rows = match monitor.spending(&app.http, &projects, !all_time).await {
                 Ok(rows) => rows,
                 Err(error) => {
@@ -412,7 +385,7 @@ async fn main() -> Result<()> {
         &env::var("DATA_DIR").unwrap_or_else(|_| "data".into()),
     ))
     .await?;
-    db::register(&db, &gemini.keys).await?;
+    db::register(&db, &gemini.key).await?;
     let app = Arc::new(App {
         db,
         gemini,

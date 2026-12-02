@@ -22,6 +22,8 @@
   nav a[aria-current] { border-color: var(--ink); color: var(--ink); font-weight: 600; }
   section { margin-top: 28px; }
   button, select, input { font: inherit; color: inherit; min-height: 34px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--paper); }
+  select { appearance: none; padding-right: 2.25rem; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23606060' stroke-width='1.5'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 10px center; }
+  @media (prefers-color-scheme: dark) { select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23aaaaaa' stroke-width='1.5'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E"); } }
   input { min-width: 0; }
   button, select, summary { cursor: pointer; }
   button:hover, summary:hover { background: var(--soft); }
@@ -100,7 +102,7 @@
     <div class="bar subhead"><h2>Project spending</h2><select id="spend-period" aria-label="Project spending period"><option value="month">This month</option><option value="all">All time</option></select></div>
     <div class="scroll"><table aria-label="Project spending"><thead><tr><th>Project</th><th class="num">Total cost</th></tr></thead><tbody id="spending"></tbody></table></div>
     <p id="spend" aria-live="polite" class="note" hidden></p>
-    <div class="bar subhead"><h2>API keys</h2><select id="period" aria-label="Key activity and spending period"><option value="month">This month</option><option value="all">All time</option></select></div>
+    <div class="bar subhead"><h2>Gemini API</h2><select id="period" aria-label="API activity period"><option value="month">This month</option><option value="all">All time</option></select></div>
     <div class="scroll"><table aria-label="Key activity">
       <thead><tr><th>Key ID</th><th>Project</th><th>Status</th><th class="num">Searches</th><th class="num">Prompted fetches</th></tr></thead>
       <tbody id="keys"></tbody>

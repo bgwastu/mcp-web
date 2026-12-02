@@ -12,10 +12,7 @@ use sqlx::SqlitePool;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env,
-    sync::{
-        LazyLock, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -27,8 +24,7 @@ pub struct Key {
     cooldown: Mutex<HashMap<&'static str, Instant>>,
 }
 pub struct Gemini {
-    pub keys: Vec<Key>,
-    turn: AtomicUsize,
+    pub key: Key,
     slots: Semaphore,
 }
 #[derive(Clone)]
@@ -38,40 +34,25 @@ pub struct Answer {
 }
 impl Gemini {
     pub fn load() -> Result<Self> {
-        let mut keys: Vec<Key> = Vec::new();
-        for entry in env::var("GEMINI_API_KEY")?
-            .split(',')
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
-            let (project, secret) = entry.split_once(':').unwrap_or(("", entry));
-            ensure!(
-                !secret.is_empty()
-                    && !secret.contains(char::is_whitespace)
-                    && project
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-                "Invalid Gemini key configuration"
-            );
-            let id = format!("{:x}", Sha256::digest(secret.as_bytes()))[..12].to_owned();
-            if let Some(existing) = keys.iter().find(|k| k.id == id) {
-                ensure!(
-                    existing.project == project,
-                    "A Gemini key is assigned to two projects"
-                );
-            } else {
-                keys.push(Key {
-                    id,
-                    project: project.to_owned(),
-                    secret: secret.to_owned(),
-                    cooldown: Mutex::default(),
-                });
-            }
-        }
-        ensure!(!keys.is_empty(), "GEMINI_API_KEY is empty");
+        let entry = env::var("GEMINI_API_KEY")?;
+        let secret = entry.trim();
+        let project = env::var("GOOGLE_PROJECT_ID")?;
+        ensure!(
+            !secret.is_empty()
+                && !secret.contains(char::is_whitespace)
+                && !project.is_empty()
+                && project
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "Set one GEMINI_API_KEY and its GOOGLE_PROJECT_ID"
+        );
         Ok(Self {
-            keys,
-            turn: AtomicUsize::new(0),
+            key: Key {
+                id: format!("{:x}", Sha256::digest(secret.as_bytes()))[..12].to_owned(),
+                project: project.to_owned(),
+                secret: secret.to_owned(),
+                cooldown: Mutex::default(),
+            },
             slots: Semaphore::new(16),
         })
     }
@@ -87,85 +68,76 @@ impl Gemini {
         let _slot = tokio::time::timeout(Duration::from_secs(4), self.slots.acquire())
             .await
             .context("Gemini is busy")??;
-        let available = |key: &Key| {
+        let key = &self.key;
+        let available = {
             let cooldown = key.cooldown.lock().unwrap();
             ["*", model].iter().all(|scope| {
                 cooldown
-                    .get(scope)
+                    .get(*scope)
                     .is_none_or(|until| *until <= Instant::now())
             })
         };
-        let mut keys: Vec<_> = self.keys.iter().filter(|key| available(key)).collect();
-        ensure!(!keys.is_empty(), "No available keys for {model}");
-        let start = self.turn.fetch_add(1, Ordering::Relaxed) % keys.len();
-        keys.rotate_left(start);
-        let mut failure = format!("No available keys for {model}");
-        for key in keys {
-            if !available(key) {
-                continue;
-            }
-            let day = Utc::now()
-                .with_timezone(&chrono_tz::America::Los_Angeles)
-                .date_naive()
-                .to_string();
-            if tool == "search" {
-                db::attempt(db, &day, &key.id, model).await?;
-            }
-            let month = crate::monitor::Monitor::window().1;
-            let guarded = tool == "search" && !key.project.is_empty();
-            if guarded {
-                db::reserve_search(db, &month, &key.project).await?;
-            }
-            let res = http.post(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"))
-                .header("x-goog-api-key", &key.secret).json(body).send().await?;
-            let status = res.status();
-            let delay = res
-                .headers()
-                .get("retry-after")
-                .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
-            let v: Value = res.json().await?;
-            if status.is_success() {
-                db::generation(
-                    db,
-                    &day,
-                    key,
-                    model,
-                    tool,
-                    &v,
-                    guarded.then_some(month.as_str()),
-                )
-                .await?;
-                return Ok(v);
-            }
-            if guarded && status.is_client_error() {
-                db::release_search(db, &month, &key.project).await?;
-            }
-            failure = format!("{model} returned HTTP {}", status.as_u16());
-            let invalid = invalid_key(status, &v);
-            let limited = status.as_u16() == 429;
-            if !(invalid || limited || status.as_u16() == 403 || status.is_server_error()) {
-                bail!("{failure}");
-            }
-            let until = Instant::now()
-                + Duration::from_secs(
-                    delay
-                        .unwrap_or(if invalid { 300 } else { 30 })
-                        .clamp(1, 86400),
-                );
-            for other in &self.keys {
-                if other.id == key.id
-                    || (limited && !key.project.is_empty() && other.project == key.project)
-                {
-                    other
-                        .cooldown
-                        .lock()
-                        .unwrap()
-                        .insert(if invalid { "*" } else { model }, until);
-                }
-            }
+        ensure!(available, "{model} is temporarily unavailable");
+        let day = Utc::now()
+            .with_timezone(&chrono_tz::America::Los_Angeles)
+            .date_naive()
+            .to_string();
+        if tool == "search" {
+            db::attempt(db, &day, &key.id, model).await?;
         }
-        bail!("{failure}")
+        let month = crate::monitor::Monitor::window().1;
+        let guarded = tool == "search" && !key.project.is_empty();
+        if guarded {
+            db::reserve_search(db, &month, &key.project).await?;
+        }
+        let res = http
+            .post(format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            ))
+            .header("x-goog-api-key", &key.secret)
+            .json(body)
+            .send()
+            .await?;
+        let status = res.status();
+        let delay = res
+            .headers()
+            .get("retry-after")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let v: Value = res.json().await?;
+        if status.is_success() {
+            db::generation(
+                db,
+                &day,
+                key,
+                model,
+                tool,
+                &v,
+                guarded.then_some(month.as_str()),
+            )
+            .await?;
+            return Ok(v);
+        }
+        if guarded && status.is_client_error() {
+            db::release_search(db, &month, &key.project).await?;
+        }
+        let failure = format!("{model} returned HTTP {}", status.as_u16());
+        let invalid = invalid_key(status, &v);
+        let limited = status.as_u16() == 429;
+        if !(invalid || limited || status.as_u16() == 403 || status.is_server_error()) {
+            bail!("{failure}");
+        }
+        let until = Instant::now()
+            + Duration::from_secs(
+                delay
+                    .unwrap_or(if invalid { 300 } else { 30 })
+                    .clamp(1, 86400),
+            );
+        key.cooldown
+            .lock()
+            .unwrap()
+            .insert(if invalid { "*" } else { model }, until);
+        bail!("{failure}");
     }
 
     pub async fn check_key(http: &Client, key: &Key) -> &'static str {
