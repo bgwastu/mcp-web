@@ -207,7 +207,6 @@
     $("projects").replaceChildren();
     $("spending").replaceChildren();
     $("pricing").hidden = true;
-    $("cost-heading").hidden = true;
     $("spend").hidden = true;
     $("spend").textContent = $("usage-note").textContent = "";
     $("forget").hidden = $("result").hidden = true;
@@ -355,7 +354,6 @@
     if (price) $("pricing-source").href = price.source;
     const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style: "currency", currency}).format(amount);
     const billing = data.billing_configured;
-    $("cost-heading").hidden = true;
     $("spend").hidden = !billing;
     const notes = new Set(data.grounding_error ? [data.grounding_error] : []);
     $("projects").replaceChildren();
