@@ -443,7 +443,10 @@
         const url = "/usage?" + new URLSearchParams({source: "billing", period});
         billingReports = (await (await request(url, token, { signal })).json()).projects.map(row => [row.project, row]);
       }
-      if (current()) renderUsage(data, projects, new Map([...quotaReports, ...billingReports]));
+      const reports = new Map(quotaReports);
+      for (const [project, billing] of billingReports)
+        reports.set(project, { ...reports.get(project), ...billing });
+      if (current()) renderUsage(data, projects, reports);
     } catch (error) {
       if (!current()) return;
       $("projects").replaceChildren();
