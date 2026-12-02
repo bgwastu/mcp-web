@@ -1,0 +1,1 @@
+Use Conventional Commits. Start the subject with a type such as `feat`, `fix`, `refactor`, or `docs`, an optional scope, and a short imperative description. For example, `fix(fetch): retry on model quota exhaustion`.

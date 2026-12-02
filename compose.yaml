@@ -1,0 +1,88 @@
+services:
+  mcp-web:
+    image: ghcr.io/bgwastu/mcp-web:latest
+    build: .
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        if [ ! -s /run/browser-auth/key ]; then
+          tmp=$$(mktemp /run/browser-auth/key.XXXXXX)
+          od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$$tmp"
+          ln "$$tmp" /run/browser-auth/key || test -s /run/browser-auth/key
+          rm "$$tmp"
+        fi
+        export CAMOFOX_API_KEY=$$(cat /run/browser-auth/key)
+        exec mcp-web
+    depends_on:
+      warp:
+        condition: service_healthy
+    environment:
+      DATA_DIR: ${DATA_DIR:-/data}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?required}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?required}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      GOOGLE_BILLING_TABLE: ${GOOGLE_BILLING_TABLE:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      HTTP_PROXY: http://warp:1080
+      HTTPS_PROXY: http://warp:1080
+      NO_PROXY: localhost,127.0.0.1,::1,warp
+    volumes:
+      - data:/data
+      - browser-auth:/run/browser-auth
+      - ./google:/run/google:ro
+    healthcheck:
+      test: [CMD, curl, -fsS, --noproxy, "*", http://127.0.0.1:3000/health]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 30s
+
+  camofox:
+    image: ghcr.io/jo-inc/camofox-browser:1.18.1
+    network_mode: service:mcp-web
+    command:
+      - sh
+      - -ec
+      - |
+        until [ -s /run/browser-auth/key ]; do sleep 1; done
+        export CAMOFOX_ACCESS_KEY=$$(cat /run/browser-auth/key)
+        exec node --max-old-space-size=128 server.js
+    volumes:
+      - browser-auth:/run/browser-auth:ro
+    depends_on:
+      mcp-web:
+        condition: service_started
+        restart: true
+    environment:
+      CAMOFOX_BIND_HOST: 127.0.0.1
+      CAMOFOX_PORT: "9377"
+      PROXY_HOST: warp
+      PROXY_PORT: "1080"
+      CAMOFOX_CRASH_REPORT_ENABLED: "false"
+    shm_size: "2gb"
+    tmpfs:
+      - /root/.camofox
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:9377/health').then(r=>process.exit(r.ok ? 0 : 1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 2m
+
+  warp:
+    image: caomingjun/warp:latest
+    environment:
+      GOST_ARGS: "-L :1080"
+      WARP_SLEEP: "2"
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.conf.all.src_valid_mark: "1"
+      net.ipv6.conf.all.disable_ipv6: "0"
+    volumes:
+      - warp-data:/var/lib/cloudflare-warp
+
+volumes:
+  data:
+  warp-data:
+  browser-auth:

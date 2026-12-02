@@ -1,0 +1,6 @@
+*
+!Cargo.toml
+!Cargo.lock
+!dashboard.html
+!src/
+!src/**

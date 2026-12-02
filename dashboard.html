@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mcp-web</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #fff; --fg: #1c1d1f; --muted: #686b70; --line: #e3e4e6; --sunk: #f5f5f6;
+    --pass: #1a7f37; --fail: #c4291c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #131416; --fg: #e4e5e7; --muted: #a1a4aa; --line: #2a2c30; --sunk: #1b1c1f;
+      --pass: #4ac26b; --fail: #f2705f;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
+  main { max-width: 68rem; margin: auto; padding: 24px 20px 64px; }
+  header, .bar, form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  header { padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+  header button, .bar button { margin-left: auto; }
+  h1 { margin: 0 4px 0 0; font-size: 16px; }
+  h2 { margin: 0; font-size: 14px; }
+  section { margin-top: 24px; }
+  .muted, th, #auth-status, #history-status, #status { color: var(--muted); }
+  .pass { color: var(--pass); }
+  .fail { color: var(--fail); }
+  button, input { min-height: 32px; padding: 4px 8px; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+  button { cursor: pointer; }
+  button:hover { background: var(--sunk); }
+  button:disabled { opacity: .5; cursor: default; }
+  .primary, [aria-pressed="true"] { color: var(--bg); background: var(--fg); border-color: var(--fg); }
+  .primary:hover, [aria-pressed="true"]:hover { background: var(--fg); opacity: .85; }
+  .link { color: var(--muted); border-color: transparent; }
+  :focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+  input { min-width: 0; flex: 1; }
+  #auth { margin-top: 16px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 4px; }
+  #auth input { max-width: 24rem; }
+  #auth-status, #history-status { margin: 8px 0 0; }
+  #auth-status:empty, #history-status:empty, #status:empty { display: none; }
+  dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); margin: 8px 0 0; border-top: 1px solid var(--line); }
+  dt, dd { margin: 0; padding: 6px 0; border-bottom: 1px solid var(--line); }
+  dt { padding: 10px 20px 10px 0; color: var(--muted); }
+  dd { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+  code, pre, #input { font: 12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+  #runner { margin-top: 8px; }
+  .seg { display: inline-flex; }
+  .seg button:first-child { border-radius: 4px 0 0 4px; }
+  .seg button + button { border-radius: 0; margin-left: -1px; }
+  .seg button:last-child { border-radius: 0 4px 4px 0; }
+  #status { display: block; margin-top: 8px; }
+  table { border-collapse: collapse; width: 100%; margin-top: 8px; border-top: 1px solid var(--line); }
+  th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--line); }
+  th { font-size: 12px; font-weight: 500; }
+  th:first-child, td:first-child { padding-left: 0; }
+  th:last-child, td:last-child { text-align: right; padding-right: 0; }
+  .time, .state, .duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .target { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .detail td { text-align: left; padding-bottom: 12px; }
+  .detail strong { display: block; margin-top: 8px; font-size: 12px; }
+  pre { margin: 6px 0 0; max-height: 26rem; overflow: auto; white-space: pre-wrap; padding: 10px 12px; background: var(--sunk); border: 1px solid var(--line); border-radius: 4px; }
+  #prompt { flex-basis: 100%; }
+  .usage-controls { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  select { padding: 5px 8px; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+  .table-scroll { overflow-x: auto; }
+  #key-table { min-width: 580px; font-variant-numeric: tabular-nums; }
+  #spend { font-size: 22px; margin: 10px 0 0; }
+  #usage-note { margin: 8px 0; }
+  #more { margin-top: 10px; }
+  @media (max-width: 520px) {
+    main { padding-inline: 14px; }
+    #runner .seg { flex-basis: 100%; }
+    th, td { padding-inline: 4px; }
+    .duration { display: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>mcp-web</h1>
+    <button id="forget" class="link" hidden>Forget token</button>
+  </header>
+
+  <form id="auth">
+    <label for="token">Bearer token</label>
+    <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+    <button id="save" class="primary">Save</button>
+  </form>
+  <p id="auth-status" role="status"></p>
+
+  <section aria-labelledby="connect">
+    <h2 id="connect">Connect</h2>
+    <dl>
+      <dt>Endpoint</dt>
+      <dd><code id="endpoint"></code><button data-copy="endpoint" class="link" aria-label="Copy endpoint">Copy</button></dd>
+      <dt>API key</dt><dd><code aria-label="Hidden API key">••••••••</code><button data-copy="key" class="link" disabled>Copy key</button></dd>
+      <dt>Client JSON</dt><dd><details><summary>View configuration</summary><pre id="config"></pre></details>
+        <button data-copy="json" class="link" disabled>Copy JSON</button></dd>
+    </dl>
+  </section>
+
+  <section aria-labelledby="test">
+    <h2 id="test">Try a tool</h2>
+    <form id="runner">
+      <div class="seg" role="group" aria-label="Tool">
+        <button type="button" data-tool="fetch" aria-pressed="true">Fetch</button>
+        <button type="button" data-tool="search" aria-pressed="false">Search</button>
+      </div>
+      <input id="input" aria-label="Public URL" placeholder="https://example.com" required spellcheck="false" autocomplete="off">
+      <button id="run" class="primary">Run tool</button>
+      <input id="prompt" aria-label="Fetch prompt (optional)" placeholder="Optional prompt, e.g. extract the supported versions and their release dates" maxlength="2000">
+    </form>
+    <output id="status" role="status"></output>
+    <pre id="result" hidden></pre>
+  </section>
+
+  <section id="usage" aria-labelledby="usage-heading" hidden>
+    <div class="bar">
+      <h2 id="usage-heading">Gemini keys</h2>
+      <div class="usage-controls">
+        <label for="period">Spending period</label>
+        <select id="period"><option value="month">This month</option><option value="all">All time</option></select>
+        <button id="usage-refresh" type="button">Refresh</button>
+      </div>
+    </div>
+    <p id="spend" aria-live="polite"></p>
+    <div class="table-scroll"><table id="key-table">
+      <thead><tr><th>Key ID</th><th>Status</th><th>Project</th><th>Searches</th><th>Prompted fetches</th><th>Project grounding left today</th><th>Project billed cost</th></tr></thead>
+      <tbody id="keys"></tbody>
+    </table></div>
+    <p id="usage-note" class="muted" role="status"></p>
+  </section>
+
+  <section id="history" aria-labelledby="history-heading" hidden>
+    <div class="bar">
+      <h2 id="history-heading">Request history</h2>
+      <span class="muted">Last 7 days</span>
+      <button id="refresh" class="link">Refresh</button>
+    </div>
+    <p id="history-status" role="status"></p>
+    <table id="requests" hidden>
+      <thead><tr><th>Time</th><th>Tool</th><th>Target</th><th>Result</th><th class="duration">Duration</th><th>Details</th></tr></thead>
+      <tbody id="entries"></tbody>
+    </table>
+    <button id="more" hidden>Load older</button> <button id="clear" hidden>Clear all logs</button>
+  </section>
+</main>
+
+<script type="module">
+  const $ = id => document.getElementById(id);
+  const endpoint = new URL("/mcp", location.origin).href;
+  const tokenKey = "mcp-web-token";
+  const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const duration = ms => ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(2) + " s";
+  const responseText = result => result.content.every(item => item.type === "text")
+    ? result.content.map(item => item.text).join("\n")
+    : JSON.stringify(result, null, 2);
+  let auth = new AbortController();
+  let token = "";
+  let nextPage = null;
+  let tool = "fetch";
+
+  $("endpoint").textContent = endpoint;
+  const config = key => JSON.stringify({ mcpServers: { "mcp-web": { type: "http", url: endpoint,
+    headers: { Authorization: "Bearer " + key } } } }, null, 2);
+  $("config").textContent = config("••••••••");
+  const copyButtons = document.querySelectorAll("[data-copy]");
+  for (const button of copyButtons) {
+    const label = button.textContent;
+    button.onclick = async () => {
+      const kind = button.dataset.copy;
+      if (kind !== "endpoint" && !token) return;
+      try {
+        await navigator.clipboard.writeText(kind === "endpoint" ? endpoint : kind === "key" ? token : config(token));
+        button.textContent = "Copied";
+      } catch { button.textContent = "Copy failed"; }
+      setTimeout(() => button.textContent = label, 1500);
+    };
+  }
+
+  async function request(url, bearer, options = {}) {
+    const headers = new Headers(options.headers);
+    if (bearer) headers.set("Authorization", "Bearer " + bearer);
+    const response = await fetch(url, { ...options, headers });
+    if (response.ok) return response;
+    throw Object.assign(new Error(response.status === 401 ? "Enter a valid bearer token." : "HTTP " + response.status), {
+      status: response.status,
+    });
+  }
+
+  function lock(message = "") {
+    for (const button of copyButtons) button.disabled = button.dataset.copy !== "endpoint";
+    auth.abort();
+    auth = new AbortController();
+    token = "";
+    $("auth").hidden = false;
+    $("auth-status").textContent = message;
+    $("keys").replaceChildren();
+    $("spend").textContent = $("usage-note").textContent = "";
+    $("forget").hidden = $("usage").hidden = $("history").hidden = $("result").hidden = true;
+    $("token").value = $("status").textContent = $("result").textContent = "";
+    $("save").disabled = $("run").disabled = $("refresh").disabled = $("more").disabled = $("clear").disabled = false;
+    $("entries").replaceChildren();
+  }
+
+  function forget(message = "") {
+    lock(message);
+    localStorage.removeItem(tokenKey);
+  }
+
+  async function unlock(candidate) {
+    lock();
+    if (!candidate) return;
+    const { signal } = auth;
+    $("save").disabled = true;
+    $("auth-status").textContent = "Validating token…";
+    try {
+      const page = await (await request("/history", candidate, { signal })).json();
+      if (signal.aborted) return;
+      localStorage.setItem(tokenKey, candidate);
+      token = candidate;
+      for (const button of copyButtons) button.disabled = false;
+      $("auth").hidden = true;
+      $("auth-status").textContent = "";
+      $("forget").hidden = $("usage").hidden = $("history").hidden = false;
+      renderHistory(page);
+      refreshUsage();
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.status === 401 && localStorage.getItem(tokenKey) === candidate) forget(error.message);
+      else $("auth-status").textContent = error.message;
+    } finally {
+      if (!signal.aborted) $("save").disabled = false;
+    }
+  }
+
+  $("auth").onsubmit = event => {
+    event.preventDefault();
+    unlock($("token").value.trim());
+  };
+  $("forget").onclick = () => forget();
+  window.addEventListener("storage", event => {
+    if (event.key === tokenKey || event.key === null) unlock(event.newValue || "");
+  });
+
+  function renderHistory(page, append = false) {
+    if (!append) $("entries").replaceChildren();
+    for (const entry of page.rows) {
+      const row = $("entries").insertRow();
+      const columns = [
+        ["time", date.format(entry.time)],
+        ["", entry.tool],
+        ["target", entry.target],
+        ["state " + (entry.failed ? "fail" : "pass"), entry.failed ? "Failed" : "Passed"],
+        ["duration", duration(entry.ms)],
+      ];
+      for (const [className, value] of columns) {
+        const cell = row.insertCell();
+        cell.className = className;
+        cell.textContent = value;
+      }
+      const button = document.createElement("button");
+      button.className = "link";
+      button.textContent = "View";
+      button.setAttribute("aria-expanded", "false");
+      button.onclick = () => viewEntry(row, button, entry.id);
+      row.insertCell().append(button);
+    }
+    nextPage = page.next;
+    $("more").hidden = nextPage === null;
+    $("clear").hidden = $("requests").hidden = !$("entries").rows.length;
+    $("history-status").textContent = $("requests").hidden ? "No requests in the last 7 days." : "";
+  }
+
+  async function viewEntry(row, button, id) {
+    if (button.getAttribute("aria-expanded") === "true") {
+      row.nextElementSibling.remove();
+      button.setAttribute("aria-expanded", "false");
+      button.textContent = "View";
+      return;
+    }
+    const { signal } = auth;
+    const detail = document.createElement("tr");
+    detail.className = "detail";
+    const cell = detail.insertCell();
+    cell.colSpan = row.cells.length;
+    cell.textContent = "Loading…";
+    row.after(detail);
+    button.setAttribute("aria-expanded", "true");
+    button.textContent = "Hide";
+    try {
+      const entry = await (await request("/history?id=" + id, token, { signal })).json();
+      if (!detail.isConnected) return;
+      cell.replaceChildren();
+      for (const [label, text] of [["Parameters", JSON.stringify(entry.parameters, null, 2)], ["Response", responseText(entry.response)]]) {
+        const heading = document.createElement("strong");
+        const body = document.createElement("pre");
+        heading.textContent = label;
+        body.textContent = text;
+        cell.append(heading, body);
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.status === 401) forget(error.message);
+      else cell.textContent = error.status === 404 ? "This request has expired." : error.message;
+    }
+  }
+
+  async function refreshHistory(before, clear = false) {
+    if (!token || $("refresh").disabled) return;
+    const { signal } = auth;
+    $("refresh").disabled = $("more").disabled = $("clear").disabled = true;
+    $("history-status").textContent = "Loading…";
+    try {
+      if (clear) await request("/history", token, { method: "DELETE", signal });
+      const url = before ? "/history?before=" + before : "/history";
+      const page = await (await request(url, token, { signal })).json();
+      if (!signal.aborted) renderHistory(page, Boolean(before));
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.status === 401) forget(error.message);
+      else $("history-status").textContent = error.message;
+    } finally {
+      if (!signal.aborted) $("refresh").disabled = $("more").disabled = $("clear").disabled = false;
+    }
+  }
+  $("refresh").onclick = () => refreshHistory(null);
+  $("more").onclick = () => refreshHistory(nextPage);
+  $("clear").onclick = () => {
+    if (confirm("Permanently delete all request logs, including saved inputs and responses?")) refreshHistory(null, true);
+  };
+
+  let usageRevision = 0;
+  async function refreshUsage() {
+    const revision = ++usageRevision;
+    const { signal } = auth;
+    const period = $("period").value;
+    const current = () => !signal.aborted && revision === usageRevision;
+    $("usage-note").textContent = "Loading usage…";
+    try {
+      const data = await (await request("/usage?period=" + period, token, { signal })).json();
+      if (!current()) return;
+      const projects = [...new Set(data.keys.filter(k => k.active).map(k => k.project))];
+      const reports = new Map(await Promise.all(projects.filter(p => p && data.reporting_connected).map(async p => {
+        try {
+          const report = await request("/usage?" + new URLSearchParams({ source: "google", project: p, period }), token, { signal });
+          return [p, await report.json()];
+        } catch { return [p, null]; }
+      })));
+      if (!current()) return;
+      const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style:"currency",currency}).format(amount);
+      const costs = projects.map(p => reports.get(p)?.spend);
+      const complete = costs.length && costs.every(s => s && s.currency === costs[0]?.currency);
+      $("spend").textContent = complete ? "Billed total " + money({currency:costs[0].currency, amount:costs.reduce((n,s) => n+s.amount,0)}) : "Billed total unavailable";
+      const rows = document.createDocumentFragment();
+      for (const k of data.keys) {
+        const row = document.createElement("tr");
+        const report = reports.get(k.project);
+        const daily = report?.daily?.map(q => q.remaining.toLocaleString() + " / " + q.limit.toLocaleString() + (q.labels?.model ? " · " + q.labels.model : ""));
+        for (const value of [k.key_id, k.status, k.project || "Unassigned", k.searches, k.extractions,
+          daily?.length ? daily.join(", ") : "Unavailable", report?.spend ? money(report.spend) : "Unavailable"]) {
+          row.insertCell().textContent = value;
+        }
+        rows.append(row);
+      }
+      $("keys").replaceChildren(rows);
+      const notes = new Set(["Search and fetch counts cover this server. Google reports quota and billed costs per project. Each project is counted once in the total."]);
+      if (!data.reporting_connected) notes.add("Connect a Google reporting identity for quota and billing.");
+      if (projects.includes("")) notes.add("Set the project ID for each key to read its reports.");
+      for (const report of reports.values()) {
+        if (report?.billing_error) notes.add(report.billing_error + ".");
+        if (report?.quota_error) notes.add(report.quota_error + ".");
+      }
+      $("usage-note").textContent = [...notes].join(" ");
+    } catch (error) {
+      if (!current()) return;
+      $("keys").replaceChildren();
+      $("spend").textContent = "";
+      if (error.status === 401) forget(error.message);
+      else $("usage-note").textContent = "Usage unavailable. " + error.message;
+    }
+  }
+  $("period").onchange = $("usage-refresh").onclick = refreshUsage;
+
+  for (const button of document.querySelectorAll("[data-tool]")) {
+    button.onclick = () => {
+      tool = button.dataset.tool;
+      $("prompt").hidden = tool !== "fetch";
+      for (const option of document.querySelectorAll("[data-tool]"))
+        option.setAttribute("aria-pressed", String(option === button));
+      $("input").setAttribute("aria-label", { fetch: "Public URL", search: "Search query" }[tool]);
+      $("input").placeholder = { fetch: "https://example.com", search: "How do Docker health checks work?" }[tool];
+    };
+  }
+
+  async function runTool(tool, args, bearer, signal) {
+    const headers = { Accept: "application/json, text/event-stream", "Content-Type": "application/json" };
+    let id = 0;
+    async function rpc(method, params) {
+      const notification = method === "notifications/initialized";
+      const response = await request(endpoint, bearer, {
+        method: "POST", headers, signal,
+        body: JSON.stringify({ jsonrpc: "2.0", ...(notification ? {} : { id: ++id }), method, params }),
+      });
+      if (notification) return;
+      const raw = await response.text();
+      const reply = response.headers.get("content-type")?.includes("text/event-stream")
+        ? raw.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/)
+          .filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n"))
+          .filter(Boolean).map(data => JSON.parse(data)).find(message => message.id === id)
+        : JSON.parse(raw);
+      if (!reply?.result) throw new Error(reply?.error?.message || "MCP returned no result.");
+      return reply.result;
+    }
+    const { protocolVersion } = await rpc("initialize", {
+      protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "mcp-web-dashboard", version: "1" },
+    });
+    headers["MCP-Protocol-Version"] = protocolVersion;
+    await rpc("notifications/initialized");
+    return rpc("tools/call", { name: tool, arguments: args });
+  }
+
+  $("runner").onsubmit = async event => {
+    event.preventDefault();
+    const { signal } = auth;
+    $("run").disabled = $("result").hidden = true;
+    $("status").textContent = "Running…";
+    const start = performance.now();
+    try {
+      const input = $("input").value.trim();
+      const field = { fetch: "url", search: "query" }[tool];
+      const args = { [field]: input };
+      if (tool === "fetch" && $("prompt").value.trim()) args.prompt = $("prompt").value.trim();
+      const result = await runTool(tool, args, token, signal);
+      if (signal.aborted) return;
+      $("result").textContent = responseText(result);
+      $("result").hidden = false;
+      $("status").textContent = (result.isError ? "Failed" : "Passed") + " · " + duration(Math.round(performance.now() - start));
+      refreshHistory(null);
+      refreshUsage();
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.status === 401) {
+        forget(error.message);
+        $("token").focus();
+      } else $("status").textContent = error.message;
+    } finally {
+      if (!signal.aborted) $("run").disabled = false;
+    }
+  };
+
+  try {
+    unlock(localStorage.getItem(tokenKey) || "");
+  } catch (error) {
+    $("auth-status").textContent = error.message;
+  }
+</script>
+</body>
+</html>
