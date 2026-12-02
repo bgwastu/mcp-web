@@ -7,6 +7,8 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::{env, path::Path, sync::Arc, time::Duration};
 
+pub const FREE_SEARCH_QUERIES_PER_MONTH: i64 = 5_000;
+
 pub struct Monitor {
     provider: Arc<dyn TokenProvider>,
     billing_table: Option<String>,
@@ -256,8 +258,11 @@ impl Monitor {
                 rows.iter()
                     .try_fold(0_i64, |sum, row| sum.checked_add(row["value"].as_i64()?))
             });
+        let monthly_balance = monthly_queries
+            .filter(|&used| used >= 0)
+            .map(|used| (FREE_SEARCH_QUERIES_PER_MONTH - used).max(0));
         Ok(
-            json!({"source":"google_cloud_monitoring","project":project,"start":start,"end":now,"metric":"generate_content_search_request_usage","usage_series":usage,"limit_series":limits,"daily":daily,"monthly_search_queries":{"used":monthly_queries,"start":month_start,"end":now}}),
+            json!({"source":"google_cloud_monitoring","project":project,"start":start,"end":now,"metric":"generate_content_search_request_usage","usage_series":usage,"limit_series":limits,"daily":daily,"monthly_search_queries":{"used":monthly_queries,"free_allowance":FREE_SEARCH_QUERIES_PER_MONTH,"free_remaining":monthly_balance,"start":month_start,"end":now}}),
         )
     }
 }

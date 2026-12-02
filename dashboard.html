@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MCP Web</title>
 <style>
-  :root { color-scheme: light dark; --bg: #fafaf8; --paper: #fff; --ink: #222522; --muted: #60665f; --line: #d7dbd4; --soft: #f0f2ed; --accent: #296047; --bad: #a93b31; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #181b19; --paper: #1e221f; --ink: #e5e9e2; --muted: #afb6ac; --line: #3b423c; --soft: #272c28; --accent: #95ccb0; --bad: #ffa9a1; } }
+  :root { color-scheme: light dark; --bg: #fafafa; --paper: #fff; --ink: #000; --muted: #606060; --line: #d8d8d8; --soft: #efefef; accent-color: var(--ink); }
+  @media (prefers-color-scheme: dark) { :root { --bg: #101010; --paper: #181818; --ink: #f4f4f4; --muted: #aaa; --line: #383838; --soft: #262626; } }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; color: var(--ink); background: var(--bg); font: 15px/1.5 system-ui, sans-serif; }
   main { max-width: 66rem; margin: auto; padding: 34px clamp(16px,4vw,48px) 72px; }
-  header, .bar, .actions, nav, .controls, .allowance { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  header, .bar, .actions, nav, .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   header, .bar { justify-content: space-between; }
   header { padding-bottom: 16px; }
   h1, h2, p { margin: 0; }
@@ -28,11 +28,11 @@
   button:disabled { opacity: .45; cursor: default; }
   .primary, .seg [aria-pressed=true] { color: var(--bg); background: var(--ink); border-color: var(--ink); }
   .link { border-color: transparent; background: transparent; color: var(--muted); }
-  a { color: var(--accent); text-underline-offset: 3px; }
-  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-  .allowance { margin: 18px 0 22px; gap: 10px; align-items: baseline; }
-  #allowance { font-size: clamp(30px,5vw,44px); line-height: 1; letter-spacing: -.055em; font-weight: 600; }
-  .allowance a, .actions, .muted, .note, th, caption { color: var(--muted); font-size: 13px; }
+  a { color: var(--ink); text-underline-offset: 3px; }
+  :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+  #pricing { margin: 6px 0 12px; }
+  #pricing, .actions, .muted, .note, th, caption { color: var(--muted); font-size: 13px; }
+  #projects td:nth-child(2) { font-weight: 650; white-space: nowrap; }
   .note:not(:empty) { margin-top: 10px; }
   .scroll { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
@@ -45,7 +45,7 @@
   #spend:not([hidden]) { font-size: 14px; margin-top: 8px; }
   code, pre, .mono { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; }
   pre { max-height: 28rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; padding: 12px; background: var(--soft); border-radius: 5px; }
-  .pass { color: var(--accent); } .fail { color: var(--bad); }
+  .fail { font-weight: 650; }
   .time, .state, .duration { white-space: nowrap; }
   .target { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .detail td { padding: 14px 0; }
@@ -66,12 +66,12 @@
     th, td { font-size: 13px; padding-right: 8px; }
     th { white-space: normal; } .duration { display: none; }
     .connection-row { grid-template-columns: 4rem minmax(0,1fr) auto; gap: 6px; }
-    .allowance { row-gap: 4px; } .allowance a { flex-basis: 100%; }
     .actions, .controls { gap: 6px; }
     #usage table, #usage tbody { display: block; }
     #usage thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
     #usage tr { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px 12px; padding: 11px 0; border-bottom: 1px solid var(--line); }
     #usage td { border: 0; padding: 0; text-align: left; }
+    #projects td:nth-child(2) { grid-column: 1 / -1; font-size: 18px; }
     #projects .project, #keys .project { grid-column: 1 / -1; }
     #usage .num::before { content: attr(data-label); display: block; color: var(--muted); font: 12px/1.35 system-ui,sans-serif; margin-bottom: 3px; }
     #keys .mono { grid-column: 1 / 3; } #keys .key-status { grid-column: 3; grid-row: 1; text-align: right; }
@@ -91,9 +91,9 @@
       <h2 id="usage-heading">Search grounding</h2>
       <div class="actions"><a href="https://aistudio.google.com/spend" target="_blank" rel="noreferrer">Spending</a><button id="usage-refresh">Refresh</button></div>
     </div>
-    <p class="allowance" id="pricing" hidden><strong id="allowance"></strong> free queries / month <a id="pricing-source" target="_blank" rel="noreferrer">Gemini 3+ paid pricing</a></p>
+    <p id="pricing" hidden>Calculated per project using <a id="pricing-source" target="_blank" rel="noreferrer">Gemini 3+ paid pricing</a>.</p>
     <div class="scroll"><table aria-label="Project grounding usage">
-      <thead><tr><th>Project</th><th class="num">Queries this month</th><th class="num">Grounded requests today</th><th class="num">Checked</th><th class="num" id="cost-heading" hidden>Billed cost</th></tr></thead>
+      <thead><tr><th>Project</th><th class="num">Free queries left this month</th><th class="num">Queries used this month</th><th class="num">Grounded requests today</th><th class="num">Checked</th><th class="num" id="cost-heading" hidden>Billed cost</th></tr></thead>
       <tbody id="projects"></tbody>
     </table></div>
     <p class="note" id="usage-note" role="status"></p>
@@ -262,7 +262,7 @@
         ["time", date.format(entry.time)],
         ["", entry.tool],
         ["target", entry.target],
-        ["state " + (entry.failed ? "fail" : "pass"), entry.failed ? "Failed" : "Passed"],
+        [entry.failed ? "state fail" : "state", entry.failed ? "Failed" : "Passed"],
         ["duration", duration(entry.ms)],
       ];
       for (const [className, value] of columns) {
@@ -347,10 +347,7 @@
   function renderUsage(data, projects, reports) {
     const price = data.grounding_pricing;
     $("pricing").hidden = !price;
-    if (price) {
-      $("allowance").textContent = quantity(price.free_queries_per_month);
-      $("pricing-source").href = price.source;
-    }
+    if (price) $("pricing-source").href = price.source;
     const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style: "currency", currency}).format(amount);
     const billing = data.billing_configured;
     $("cost-heading").hidden = $("spend").hidden = !billing;
@@ -378,7 +375,10 @@
         const region = daily.length > 1 ? q.resource.location + " " : "";
         return region + quantity(q.used) + (q.limit == null ? "" : " / " + quantity(q.limit));
       });
-      const values = [quantity(report?.monthly_search_queries?.used), requests.join(", ") || "—", report?.end ? date.format(new Date(report.end)) : "—"];
+      const month = report?.monthly_search_queries;
+      const balance = Number.isSafeInteger(month?.free_remaining)
+        ? quantity(month.free_remaining) + " / " + quantity(month.free_allowance) : "—";
+      const values = [balance, quantity(month?.used), requests.join(", ") || "—", report?.end ? date.format(new Date(report.end)) : "—"];
       if (billing) values.push(report?.spend ? money(report.spend) : "—");
       for (const value of values) {
         const cell = row.insertCell();
@@ -394,7 +394,7 @@
     $("keys").replaceChildren();
     for (const k of data.keys) {
       const row = $("keys").insertRow();
-      for (const [value, cls] of [[k.key_id, "mono"], [k.project || "—", "project"], [k.status, "key-status " + (k.status === "Valid" ? "pass" : k.status === "Invalid" || k.status === "Access denied" ? "fail" : "")], [quantity(k.searches), "num"], [quantity(k.extractions), "num"]]) {
+      for (const [value, cls] of [[k.key_id, "mono"], [k.project || "—", "project"], [k.status, ["Invalid or revoked", "Access denied"].includes(k.status) ? "key-status fail" : "key-status"], [quantity(k.searches), "num"], [quantity(k.extractions), "num"]]) {
         const cell = row.insertCell();
         cell.className = cls;
         if (cls === "num") cell.dataset.label = row.closest("table").tHead.rows[0].cells[cell.cellIndex].textContent;

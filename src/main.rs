@@ -246,7 +246,7 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
                 v["reporting_connected"] = json!(app.monitor.is_some());
                 v["billing_configured"] =
                     json!(app.monitor.as_ref().is_some_and(Monitor::has_billing));
-                v["grounding_pricing"] = json!({"plan":"Gemini 3+ paid tier","free_queries_per_month":5000,"source":"https://ai.google.dev/gemini-api/docs/google-search#pricing"});
+                v["grounding_pricing"] = json!({"plan":"Gemini 3+ paid tier","free_queries_per_month":monitor::FREE_SEARCH_QUERIES_PER_MONTH,"source":"https://ai.google.dev/gemini-api/docs/google-search#pricing"});
                 let shared = &app;
                 let checks = futures_util::stream::iter(0..app.gemini.keys.len())
                     .map(|i| async move {

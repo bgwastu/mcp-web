@@ -29,7 +29,7 @@ The dashboard shows key health and calls. Keys in the same Google project share 
 2. In each Gemini project, [enable Cloud Monitoring](https://console.cloud.google.com/apis/library/monitoring.googleapis.com) and [grant that account Monitoring Viewer](https://console.cloud.google.com/iam-admin/iam). Use the same service account email even if another Google account owns the project.
 3. Label the keys with their owning project IDs, for example `GEMINI_API_KEY=project-a:key1,project-a:key2,project-b:key3`, and run `docker compose up -d --force-recreate mcp-web camofox`.
 
-Google includes 5,000 search queries per month on the Gemini 3+ paid plan. The dashboard shows the published allowance alongside each project’s measured monthly queries and daily grounded requests. A single request can run several queries. Google Cloud Monitoring reports project usage, while Google Billing determines which queries are free. [Google Search grounding pricing](https://ai.google.dev/gemini-api/docs/google-search#pricing)
+Google includes 5,000 search queries per month on the Gemini 3+ paid plan. Each configured project has one monthly balance, even when it has several keys. The dashboard subtracts that project’s monitored queries from 5,000, stops at zero, and shows a dash if usage is unavailable. A single request can run several queries. Google Cloud Monitoring reports project usage, while Google Billing determines which queries are free. [Google Search grounding pricing](https://ai.google.dev/gemini-api/docs/google-search#pricing)
 
 </details>
 
