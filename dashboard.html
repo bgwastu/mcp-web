@@ -35,7 +35,6 @@
   :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
   #pricing { margin: 6px 0 12px; }
   #pricing, .actions, .muted, .note, th, caption { color: var(--muted); font-size: 13px; }
-  #projects td:nth-child(2) { font-weight: 650; white-space: nowrap; }
   .note:not(:empty) { margin-top: 10px; }
   .scroll { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
@@ -44,8 +43,15 @@
   .num { text-align: right; }
   table :is(th,td):last-child { padding-right: 0; }
   .project { overflow-wrap: anywhere; }
-  .subhead { margin: 30px 0 6px; }
-  #spend:not([hidden]) { font-size: 14px; margin-top: 8px; }
+  .subhead { margin: 30px 0 10px; }
+  .usage-card { margin-top: 12px; padding: 16px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .project-name { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 18px; margin-top: 14px; }
+  .metric span, .metric strong { display: block; }
+  .metric span { color: var(--muted); font-size: 13px; }
+  .metric strong { margin-top: 3px; font-size: 19px; font-weight: 620; font-variant-numeric: tabular-nums; }
+  .key-state { padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; }
+  .key-state.fail { border-color: currentColor; }
   code, pre, .mono { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; }
   pre { max-height: 28rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; padding: 12px; background: var(--soft); border-radius: 5px; }
   .fail { font-weight: 650; }
@@ -70,15 +76,8 @@
     th { white-space: normal; } .duration { display: none; }
     .connection-row { grid-template-columns: 4rem minmax(0,1fr) auto; gap: 6px; }
     .actions, .controls { gap: 6px; }
-    #usage table, #usage tbody { display: block; }
-    #usage thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
-    #usage tr { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px 12px; padding: 11px 0; border-bottom: 1px solid var(--line); }
-    #usage td { border: 0; padding: 0; text-align: left; }
-    #projects td:nth-child(2) { grid-column: 1 / -1; font-size: 18px; }
-    #projects .project, #keys .project { grid-column: 1 / -1; }
-    #usage .num::before { content: attr(data-label); display: block; color: var(--muted); font: 12px/1.35 system-ui,sans-serif; margin-bottom: 3px; }
-    #keys .mono { grid-column: 1 / 3; } #keys .key-status { grid-column: 3; grid-row: 1; text-align: right; }
-    #keys .project { color: var(--muted); }
+    .metrics { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 14px; }
+    .project-name { flex-direction: column; gap: 2px; }
   }
 </style>
 </head>
@@ -92,22 +91,24 @@
   <section id="usage" aria-labelledby="usage-heading" hidden>
     <div class="bar">
       <h2 id="usage-heading">Search grounding</h2>
-      <div class="actions"><a href="https://aistudio.google.com/spend" target="_blank" rel="noreferrer">Spending</a><button id="usage-refresh">Refresh</button></div>
+      <div class="actions"><select id="period" aria-label="Usage period"><option value="month">This month</option><option value="all">All time</option></select><button id="usage-refresh">Refresh</button></div>
     </div>
-    <p id="pricing" hidden><strong id="server-balance"></strong> <a id="pricing-source" target="_blank" rel="noreferrer">Grounding pricing</a></p>
-    <div class="scroll"><table aria-label="Project grounding usage">
-      <thead><tr><th>Project</th><th class="num">Free queries left this month</th><th class="num">Queries used this month</th><th class="num">Grounded requests today</th><th class="num">Checked</th></tr></thead>
-      <tbody id="projects"></tbody>
-    </table></div>
+    <p id="pricing" class="note" hidden><a id="pricing-source" target="_blank" rel="noreferrer">Grounding pricing</a></p>
+    <div class="usage-card">
+      <div class="project-name"><a id="project-link"></a><span id="checked"></span></div>
+      <div class="metrics">
+        <div class="metric"><span>Free queries left this month</span><strong id="quota-left">—</strong></div>
+        <div class="metric"><span>Queries used this month</span><strong id="quota-used">—</strong></div>
+        <div class="metric"><span>Grounded requests today</span><strong id="grounded-today">—</strong></div>
+        <div class="metric" id="spending-metric"><span>Project spending</span><strong id="project-spend">—</strong></div>
+      </div>
+    </div>
     <p class="note" id="usage-note" role="status"></p>
-    <div class="bar subhead"><h2>Project spending</h2><select id="spend-period" aria-label="Project spending period"><option value="month">This month</option><option value="all">All time</option></select></div>
-    <div class="scroll"><table aria-label="Project spending"><thead><tr><th>Project</th><th class="num">Total cost</th></tr></thead><tbody id="spending"></tbody></table></div>
-    <p id="spend" aria-live="polite" class="note" hidden></p>
-    <div class="bar subhead"><h2>Gemini API</h2><select id="period" aria-label="API activity period"><option value="month">This month</option><option value="all">All time</option></select></div>
-    <div class="scroll"><table aria-label="Key activity">
-      <thead><tr><th>Key ID</th><th>Project</th><th>Status</th><th class="num">Searches</th><th class="num">Prompted fetches</th></tr></thead>
-      <tbody id="keys"></tbody>
-    </table></div>
+    <div class="bar subhead"><h2>Gemini API key</h2><span id="key-status" class="key-state">Checking</span></div>
+    <div class="metrics">
+      <div class="metric"><span>Searches</span><strong id="search-count">—</strong></div>
+      <div class="metric"><span>Prompted fetches</span><strong id="fetch-count">—</strong></div>
+    </div>
   </section>
 
   <section id="history" aria-labelledby="history-heading" hidden>
@@ -206,16 +207,15 @@
     token = "";
     $("auth").hidden = false;
     $("auth-status").textContent = message;
-    $("keys").replaceChildren();
-    $("projects").replaceChildren();
-    $("spending").replaceChildren();
     $("pricing").hidden = true;
-    $("spend").hidden = true;
-    $("spend").textContent = $("usage-note").textContent = "";
+    $("quota-left").textContent = $("quota-used").textContent = $("grounded-today").textContent = $("project-spend").textContent = "—";
+    $("search-count").textContent = $("fetch-count").textContent = "—";
+    $("key-status").textContent = "Checking";
+    $("usage-note").textContent = "";
     $("forget").hidden = $("result").hidden = true;
     showPanel();
     $("token").value = $("status").textContent = $("result").textContent = "";
-    $("save").disabled = $("run").disabled = $("refresh").disabled = $("more").disabled = $("clear").disabled = false;
+    $("save").disabled = $("run").disabled = $("refresh").disabled = $("usage-refresh").disabled = $("more").disabled = $("clear").disabled = false;
     $("entries").replaceChildren();
   }
 
@@ -350,71 +350,35 @@
   const count = new Intl.NumberFormat();
   const quantity = n => Number.isSafeInteger(n) ? count.format(n) : "—";
 
-  function renderUsage(data, projects, reports) {
+  function renderUsage(data, project, report) {
     const price = data.grounding_pricing;
     $("pricing").hidden = !price;
-    $("server-balance").textContent = Number.isSafeInteger(data.server_queries_left) ? quantity(data.server_queries_left) + " queries left before MCP pauses." : "";
     if (price) $("pricing-source").href = price.source;
     const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style: "currency", currency}).format(amount);
-    const billing = data.billing_configured;
-    $("spend").hidden = !billing;
     const notes = new Set(data.grounding_error ? [data.grounding_error] : []);
-    $("projects").replaceChildren();
-    for (const project of projects) {
-      const report = reports.get(project);
-      const row = $("projects").insertRow();
-      const name = row.insertCell();
-      name.className = "project";
-      if (project) {
-        const link = document.createElement("a");
-        link.href = "https://console.cloud.google.com/apis/api/generativelanguage.googleapis.com/quotas?" + new URLSearchParams({project});
-        link.target = "_blank";
-        link.rel = "noreferrer";
-        link.textContent = project;
-        name.append(link);
-      } else {
-        name.textContent = "Unassigned";
-        notes.add("Set the project ID for unassigned keys to see usage.");
-      }
-      const daily = (report?.daily || []).filter(q => q.scope === "project");
-      const requests = daily.map(q => {
-        const region = daily.length > 1 ? q.resource.location + " " : "";
-        return region + quantity(q.used) + (q.limit == null ? "" : " / " + quantity(q.limit));
-      });
-      const month = report?.monthly_search_queries;
-      const balance = Number.isSafeInteger(month?.free_remaining)
-        ? quantity(month.free_remaining) + " / " + quantity(month.free_allowance) : "—";
-      const values = [balance, quantity(month?.used), requests.join(", ") || "—", report?.end ? date.format(new Date(report.end)) : "—"];
-      for (const value of values) {
-        const cell = row.insertCell();
-        cell.className = "num";
-        cell.dataset.label = row.closest("table").tHead.rows[0].cells[cell.cellIndex].textContent;
-        cell.textContent = value;
-      }
-      if (report?.quota_error) notes.add(report.quota_error + ".");
-      else if (project && data.reporting_connected && report?.monthly_search_queries?.used == null) notes.add("Monthly query usage unavailable for " + project + ".");
-    }
+    const projectLink = $("project-link");
+    projectLink.textContent = project || "Project unavailable";
+    projectLink.href = project ? "https://console.cloud.google.com/apis/api/generativelanguage.googleapis.com/quotas?" + new URLSearchParams({project}) : "#";
+    projectLink.target = "_blank";
+    projectLink.rel = "noreferrer";
+    $("checked").textContent = report?.end ? "Checked " + date.format(new Date(report.end)) : "";
+    const month = report?.monthly_search_queries;
+    $("quota-left").textContent = quantity(month?.free_remaining);
+    $("quota-used").textContent = quantity(month?.used);
+    const daily = (report?.daily || []).filter(q => q.scope === "project");
+    $("grounded-today").textContent = daily.map(q => quantity(q.used) + (q.limit == null ? "" : " / " + quantity(q.limit))).join(", ") || "0";
+    $("spending-metric").hidden = !data.billing_configured;
+    $("project-spend").textContent = report?.spend ? money(report.spend) : "—";
+    if (report?.quota_error) notes.add(report.quota_error + ".");
+    else if (project && data.reporting_connected && month?.used == null) notes.add("Monthly query usage unavailable for " + project + ".");
     if (!data.reporting_connected) notes.add("Connect Cloud Monitoring to see project usage.");
-    $("keys").replaceChildren();
-    for (const k of data.keys) {
-      const row = $("keys").insertRow();
-      for (const [value, cls] of [[k.key_id, "mono"], [k.project || "—", "project"], [k.status, ["Invalid or revoked", "Access denied"].includes(k.status) ? "key-status fail" : "key-status"], [quantity(k.searches), "num"], [quantity(k.extractions), "num"]]) {
-        const cell = row.insertCell();
-        cell.className = cls;
-        if (cls === "num") cell.dataset.label = row.closest("table").tHead.rows[0].cells[cell.cellIndex].textContent;
-        cell.textContent = value;
-      }
-    }
-    const spendingProjects = [...reports.values()].filter(report => report && (report.spend || report.billing_error));
-    $("spending").replaceChildren();
-    for (const report of spendingProjects) {
-      const row = $("spending").insertRow();
-      row.insertCell().textContent = report.project;
-      row.insertCell().textContent = report.spend ? money(report.spend) : "—";
-      row.lastChild.className = "num";
-      if (report.billing_error) notes.add(report.billing_error + ".");
-    }
-    if (billing && !spendingProjects.length) $("spend").textContent = "No project costs reported yet.";
+    if (report?.billing_error) notes.add(report.billing_error + ".");
+    const key = data.keys.find(k => k.active);
+    const status = $("key-status");
+    status.textContent = key?.status || "Unavailable";
+    status.classList.toggle("fail", !key || ["Invalid or revoked", "Access denied", "Rate limited", "Unreachable"].includes(key.status));
+    $("search-count").textContent = quantity(key?.searches);
+    $("fetch-count").textContent = quantity(key?.extractions);
     $("usage-note").textContent = [...notes].join(" ");
   }
 
@@ -428,40 +392,31 @@
     try {
       const data = await (await request("/usage?period=" + period, token, { signal })).json();
       if (!current()) return;
-      const projects = [...new Set(data.keys.filter(k => k.active).map(k => k.project).filter(Boolean))];
-      const quotaReports = await Promise.all(projects.filter(() => data.reporting_connected).map(async project => {
+      const project = data.keys.find(k => k.active)?.project || "";
+      let report = {};
+      if (project && data.reporting_connected) {
         try {
           const url = "/usage?" + new URLSearchParams({source: "google", project, period});
-          return [project, await (await request(url, token, { signal })).json()];
+          report = await (await request(url, token, { signal })).json();
         } catch (error) {
           if (error.status === 401) throw error;
-          return [project, null];
+          report = {quota_error: error.message};
         }
-      }));
-      let billingReports = [];
+      }
       if (data.billing_configured) {
         const url = "/usage?" + new URLSearchParams({source: "billing", period});
-        billingReports = (await (await request(url, token, { signal })).json()).projects.map(row => [row.project, row]);
+        const projects = (await (await request(url, token, { signal })).json()).projects;
+        report = {...report, ...projects.find(row => row.project === project)};
       }
-      const reports = new Map(quotaReports);
-      for (const [project, billing] of billingReports)
-        reports.set(project, { ...reports.get(project), ...billing });
-      if (current()) renderUsage(data, projects, reports);
+      if (current()) renderUsage(data, project, report);
     } catch (error) {
       if (!current()) return;
-      $("projects").replaceChildren();
-      $("keys").replaceChildren();
-      $("spending").replaceChildren();
-      $("spend").hidden = true;
+      $("quota-left").textContent = $("quota-used").textContent = $("grounded-today").textContent = $("project-spend").textContent = "—";
       if (error.status === 401) forget(error.message);
       else $("usage-note").textContent = "Usage unavailable. " + error.message;
     }
   }
-  $("period").onchange = $("spend-period").onchange = $("usage-refresh").onclick = () => {
-    $("period").value = $("spend-period").value;
-    $("spend-period").value = $("period").value;
-    refreshUsage();
-  };
+  $("period").onchange = $("usage-refresh").onclick = refreshUsage;
 
   for (const button of document.querySelectorAll("[data-tool]")) {
     button.onclick = () => {
