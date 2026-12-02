@@ -36,7 +36,7 @@ Google includes 5,000 search queries per month on the Gemini 3+ paid plan. Each 
 <details>
 <summary>Usage API and request logs</summary>
 
-Use `/usage?period=month` or `/usage?period=all` for key health and call counts. Add `&source=google&project=PROJECT_ID` for quota details. To show project spending, enable standard usage cost export for your billing account and set `GOOGLE_BILLING_TABLE` to its table (`project.dataset.table`) and `GOOGLE_BILLING_ACCOUNT` to the account ID. The reporting account needs BigQuery Data Viewer on the dataset, BigQuery Job User on its project, and Billing Viewer on the account. Exported totals include credits and update daily. New exports can take up to five days to backfill.
+Use `/usage?period=month` or `/usage?period=all` for key health and call counts. Add `&source=google&project=PROJECT_ID` for quota details. To show project spending, enable standard usage cost export for your billing account and set `GOOGLE_BILLING_TABLE` to its table (`project.dataset.gcp_billing_export_v1_ACCOUNT`). The reporting account needs BigQuery Data Viewer on the dataset, BigQuery Job User on its project, and Billing Viewer on the account. Exported totals include credits and update daily. New exports can take up to five days to backfill.
 
 Request logs expire after seven days. Clearing them keeps the usage counters.
 

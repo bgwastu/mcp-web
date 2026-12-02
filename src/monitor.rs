@@ -36,9 +36,6 @@ impl Monitor {
         let billing_table = env::var("GOOGLE_BILLING_TABLE")
             .ok()
             .filter(|s| !s.is_empty());
-        let billing_account = env::var("GOOGLE_BILLING_ACCOUNT")
-            .ok()
-            .filter(|s| !s.is_empty());
         if let Some(table) = &billing_table {
             ensure!(
                 table.split('.').count() == 3
@@ -49,6 +46,12 @@ impl Monitor {
                 "Expected project.dataset.table in GOOGLE_BILLING_TABLE"
             );
         }
+        let billing_account = billing_table.as_deref().and_then(|table| {
+            let table_name = table.split('.').nth(2)?;
+            let id = table_name.strip_prefix("gcp_billing_export_v1_")?;
+            let id = id.replace('_', "-");
+            (!id.is_empty()).then_some(id)
+        });
         Ok(Some(Self {
             provider,
             billing_table,
@@ -64,7 +67,7 @@ impl Monitor {
         let account = self
             .billing_account
             .as_deref()
-            .context("Billing account is not configured")?;
+            .context("Use a standard Cloud Billing export table name")?;
         let token = self
             .provider
             .token(&["https://www.googleapis.com/auth/cloud-platform"])
