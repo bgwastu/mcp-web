@@ -17,7 +17,7 @@ use gemini::{Answer, Gemini};
 use moka::future::Cache;
 use monitor::Monitor;
 use reader::Reader;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{Implementation, MetaObject, ServerCapabilities, ServerConfig};
 use rmcp::{
     ServerHandler,
     handler::server::wrapper::Parameters,
@@ -144,7 +144,9 @@ impl Mcp {
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut result = CallToolResult::success(vec![ContentBlock::text(&a.text)]);
             if let Some(html) = &a.suggestions {
-                result.structured_content = Some(json!({"searchSuggestionsHtml":html}));
+                let mut meta = MetaObject::new();
+                meta.insert("searchSuggestionsHtml".to_owned(), json!(html));
+                result.meta = Some(meta);
             }
             Ok(result)
         }

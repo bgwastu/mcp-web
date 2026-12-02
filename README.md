@@ -8,7 +8,7 @@ The dashboard follows your device’s light or dark appearance.
 
 ## Tools
 
-- `search` takes a question and returns a Gemini summary with numbered citations.
+- `search` takes a question and returns a Markdown summary with numbered citations.
 - `fetch` takes a public URL. Omit the optional prompt to read the page as Markdown, or supply one for a Markdown answer based on the page.
 
 ## Run
