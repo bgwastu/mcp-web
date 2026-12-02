@@ -111,6 +111,11 @@ impl Gemini {
             if tool == "search" {
                 db::attempt(db, &day, &key.id, model).await?;
             }
+            let month = crate::monitor::Monitor::window().1;
+            let guarded = tool == "search" && !key.project.is_empty();
+            if guarded {
+                db::reserve_search(db, &month, &key.project).await?;
+            }
             let res = http.post(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"))
                 .header("x-goog-api-key", &key.secret).json(body).send().await?;
             let status = res.status();
@@ -121,8 +126,20 @@ impl Gemini {
                 .and_then(|s| s.parse::<u64>().ok());
             let v: Value = res.json().await?;
             if status.is_success() {
-                db::generation(db, &day, &key.id, model, tool, &v).await?;
+                db::generation(
+                    db,
+                    &day,
+                    key,
+                    model,
+                    tool,
+                    &v,
+                    guarded.then_some(month.as_str()),
+                )
+                .await?;
                 return Ok(v);
+            }
+            if guarded && status.is_client_error() {
+                db::release_search(db, &month, &key.project).await?;
             }
             failure = format!("{model} returned HTTP {}", status.as_u16());
             let invalid = invalid_key(status, &v);

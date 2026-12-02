@@ -4,7 +4,7 @@ mod monitor;
 mod reader;
 mod sources;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{Query, Request, State},
@@ -48,9 +48,55 @@ struct App {
     monitor: Option<Monitor>,
     searches: Cache<String, Arc<Answer>>,
     pages: Cache<String, Arc<String>>,
+    quota_sync: Cache<String, ()>,
     reports: Cache<(String, bool), Value>,
     key_checks: Cache<String, &'static str>,
     token: Vec<u8>,
+}
+impl App {
+    async fn grounding_remaining(&self) -> Result<Option<i64>> {
+        let projects: std::collections::BTreeSet<_> = self
+            .gemini
+            .keys
+            .iter()
+            .map(|key| key.project.as_str())
+            .collect();
+        if projects.len() == 1 && projects.contains("") {
+            return Ok(None);
+        }
+        ensure!(
+            !projects.contains(""),
+            "Assign a project to every Gemini key to check grounding usage"
+        );
+        let monitor = self
+            .monitor
+            .as_ref()
+            .context("Search and fetch paused until Cloud Monitoring is connected")?;
+        let (_, month, end) = Monitor::window();
+        self.quota_sync.try_get_with(month.clone(), async {
+            let readings = futures_util::future::try_join_all(projects.into_iter().map(|project| {
+                let read = monitor.monthly(&self.http, project, &month, &end);
+                async move { Ok::<_, anyhow::Error>((project, read.await?)) }
+            })).await?;
+            let mut tx = self.db.begin().await?;
+            for (project, used) in readings {
+                sqlx::query("INSERT INTO monthly_grounding(month,project,reported) VALUES(?,?,?)
+                    ON CONFLICT(month,project) DO UPDATE SET reported=max(reported,excluded.reported)")
+                    .bind(&month).bind(project).bind(used).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        }).await.map_err(|e| anyhow::anyhow!("Search and fetch paused: cannot verify monthly grounding usage ({e})"))?;
+        Ok(Some(db::grounding_remaining(&self.db, &month).await?))
+    }
+
+    async fn check_grounding(&self) -> Result<()> {
+        ensure!(
+            self.grounding_remaining().await? != Some(0),
+            "Search and fetch paused until the monthly grounding allowance resets"
+        );
+        Ok(())
+    }
 }
 type Shared = Arc<App>;
 #[derive(Clone)]
@@ -83,6 +129,7 @@ impl Mcp {
                 !q.is_empty() && q.chars().count() <= 2000,
                 "Use a query of 1–2000 characters"
             );
+            self.0.check_grounding().await?;
             let a = self
                 .0
                 .searches
@@ -118,6 +165,7 @@ impl Mcp {
                 prompt.is_none_or(|p| !p.is_empty() && p.chars().count() <= 2000),
                 "Use a prompt of 1–2000 characters"
             );
+            self.0.check_grounding().await?;
             let url = reader::source_url(&self.0.reader.http, url.as_str()).await?;
             let source = url.to_string();
             let page = self
@@ -243,6 +291,10 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
     match q.source.as_deref().unwrap_or("local") {
         "local" => match db::usage(&app.db, &app.gemini.keys, all_time).await {
             Ok(mut v) => {
+                match app.grounding_remaining().await {
+                    Ok(remaining) => v["server_queries_left"] = json!(remaining),
+                    Err(error) => v["grounding_error"] = json!(error.to_string()),
+                }
                 v["reporting_connected"] = json!(app.monitor.is_some());
                 v["billing_configured"] =
                     json!(app.monitor.as_ref().is_some_and(Monitor::has_billing));
@@ -338,6 +390,10 @@ async fn main() -> Result<()> {
         searches: Cache::builder()
             .max_capacity(1024)
             .time_to_live(Duration::from_secs(6 * 3600))
+            .build(),
+        quota_sync: Cache::builder()
+            .max_capacity(2)
+            .time_to_live(Duration::from_secs(30))
             .build(),
         reports: Cache::builder()
             .max_capacity(256)

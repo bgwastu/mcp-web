@@ -9,6 +9,9 @@ use std::{env, path::Path, sync::Arc, time::Duration};
 
 pub const FREE_SEARCH_QUERIES_PER_MONTH: i64 = 5_000;
 
+const SEARCH_USAGE: &str =
+    "generativelanguage.googleapis.com/quota/generate_content_search_request_usage/usage";
+
 pub struct Monitor {
     provider: Arc<dyn TokenProvider>,
     billing_table: Option<String>,
@@ -128,12 +131,7 @@ impl Monitor {
         data
     }
 
-    async fn read(&self, http: &Client, project: &str) -> Result<Value> {
-        let token = self
-            .provider
-            .token(&["https://www.googleapis.com/auth/monitoring.read"])
-            .await
-            .context("Monitoring authentication failed")?;
+    pub fn window() -> (String, String, String) {
         let local = Utc::now().with_timezone(&Los_Angeles);
         let midnight = |day| {
             Los_Angeles
@@ -144,74 +142,107 @@ impl Monitor {
                 .to_rfc3339_opts(SecondsFormat::Secs, true)
         };
         let now = local.to_utc().to_rfc3339_opts(SecondsFormat::Secs, true);
-        let start = midnight(local.day());
-        let month_start = midnight(1);
-        let series = async |metric: &str,
-                            resource: &str,
-                            selector: &str,
-                            since: &str|
-               -> Result<Vec<Value>> {
-            let mut rows = Vec::new();
-            let mut cursor = String::new();
-            let filter = format!(
-                "metric.type = \"{metric}\" AND resource.type = \"{resource}\" AND project = \"{project}\"{selector}"
-            );
-            let url = format!("https://monitoring.googleapis.com/v3/projects/{project}/timeSeries");
-            loop {
-                let mut req = http.get(&url).bearer_auth(token.as_str()).query(&[
-                    ("filter", filter.as_str()),
-                    ("interval.startTime", since),
-                    ("interval.endTime", now.as_str()),
-                    ("pageSize", "100000"),
-                ]);
-                if !cursor.is_empty() {
-                    req = req.query(&[("pageToken", &cursor)]);
-                }
-                let body: Value = req.send().await?.error_for_status()?.json().await?;
-                ensure!(
-                    list(&body["executionErrors"]).is_empty(),
-                    "Cloud Monitoring reported incomplete data"
-                );
-                for s in list(&body["timeSeries"]) {
-                    let points = list(&s["points"]);
-                    let read_number = |point: &Value| -> Result<i64> {
-                        point
-                            .pointer("/value/int64Value")
-                            .and_then(Value::as_str)
-                            .context("Missing quota value")?
-                            .parse()
-                            .context("Invalid quota value")
-                    };
-                    let n = if points.is_empty() {
-                        None
-                    } else if metric.ends_with("/limit") {
-                        Some(read_number(&points[0])?)
-                    } else {
-                        Some(points.iter().try_fold(0_i64, |sum, point| {
-                            sum.checked_add(read_number(point)?)
-                                .context("Quota usage overflow")
-                        })?)
-                    };
-                    rows.push(json!({"labels":s["metric"]["labels"],"resource":s["resource"]["labels"],"value":n,"latest_point":points.first().map(|p|&p["interval"]["endTime"])}));
-                }
-                cursor = body["nextPageToken"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                if cursor.is_empty() {
-                    break;
-                }
+        (midnight(local.day()), midnight(1), now)
+    }
+
+    async fn series(
+        &self,
+        http: &Client,
+        project: &str,
+        metric: &str,
+        resource: &str,
+        selector: &str,
+        interval: (&str, &str),
+    ) -> Result<Vec<Value>> {
+        let (since, now) = interval;
+        let token = self
+            .provider
+            .token(&["https://www.googleapis.com/auth/monitoring.read"])
+            .await
+            .context("Monitoring authentication failed")?;
+        let mut rows = Vec::new();
+        let mut cursor = String::new();
+        let filter = format!(
+            "metric.type = \"{metric}\" AND resource.type = \"{resource}\" AND project = \"{project}\"{selector}"
+        );
+        let url = format!("https://monitoring.googleapis.com/v3/projects/{project}/timeSeries");
+        loop {
+            let mut req = http.get(&url).bearer_auth(token.as_str()).query(&[
+                ("filter", filter.as_str()),
+                ("interval.startTime", since),
+                ("interval.endTime", now),
+                ("pageSize", "100000"),
+            ]);
+            if !cursor.is_empty() {
+                req = req.query(&[("pageToken", &cursor)]);
             }
-            Ok(rows)
+            let body: Value = req.send().await?.error_for_status()?.json().await?;
+            ensure!(
+                list(&body["executionErrors"]).is_empty(),
+                "Cloud Monitoring reported incomplete data"
+            );
+            for s in list(&body["timeSeries"]) {
+                let points = list(&s["points"]);
+                let read_number = |point: &Value| -> Result<i64> {
+                    point
+                        .pointer("/value/int64Value")
+                        .and_then(Value::as_str)
+                        .context("Missing quota value")?
+                        .parse()
+                        .context("Invalid quota value")
+                };
+                let n = if points.is_empty() {
+                    None
+                } else if metric.ends_with("/limit") {
+                    Some(read_number(&points[0])?)
+                } else {
+                    Some(points.iter().try_fold(0_i64, |sum, point| {
+                        sum.checked_add(read_number(point)?)
+                            .context("Quota usage overflow")
+                    })?)
+                };
+                rows.push(json!({"labels":s["metric"]["labels"],"resource":s["resource"]["labels"],"value":n,"latest_point":points.first().map(|p|&p["interval"]["endTime"])}));
+            }
+            cursor = body["nextPageToken"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+
+    pub async fn monthly(
+        &self,
+        http: &Client,
+        project: &str,
+        start: &str,
+        end: &str,
+    ) -> Result<i64> {
+        let rows = self.series(http, project, SEARCH_USAGE, "generativelanguage.googleapis.com/Location",
+            r#" AND metric.labels.limit_name = "SearchRequestUsage" AND metric.labels.model = monitoring.regex.full_match("gemini-([3-9]|[1-9][0-9]+)([.-].*)?")"#, (start, end)).await?;
+        rows.iter().try_fold(0_i64, |sum, row| {
+            let value = row["value"]
+                .as_i64()
+                .filter(|v| *v >= 0)
+                .context("Missing monthly usage")?;
+            sum.checked_add(value).context("Monthly usage overflow")
+        })
+    }
+
+    async fn read(&self, http: &Client, project: &str) -> Result<Value> {
+        let (start, month_start, now) = Self::window();
+        let series = |metric, resource, selector, since| {
+            self.series(http, project, metric, resource, selector, (since, &now))
         };
         let model = "generativelanguage.googleapis.com/Location";
         let selector = " AND resource.labels.service = \"generativelanguage.googleapis.com\" AND metric.labels.quota_metric = \"generativelanguage.googleapis.com/search_grounding_request_per_project_per_day\"";
-        let search_usage =
-            "generativelanguage.googleapis.com/quota/generate_content_search_request_usage/usage";
         let (by_model, by_project, monthly) = tokio::join!(
             async {
                 tokio::try_join!(
-                    series(search_usage, model, "", &start),
+                    series(SEARCH_USAGE, model, "", &start),
                     series(
                         "generativelanguage.googleapis.com/quota/generate_content_search_request_usage/limit",
                         model,
@@ -236,12 +267,7 @@ impl Monitor {
                     )
                 )
             },
-            series(
-                search_usage,
-                model,
-                r#" AND metric.labels.limit_name = "SearchRequestUsage" AND metric.labels.model = monitoring.regex.full_match("gemini-([3-9]|[1-9][0-9]+)([.-].*)?")"#,
-                &month_start
-            )
+            self.monthly(http, project, &month_start, &now)
         );
         // Either Google metric can be absent for a project. Keep the other report available.
         let ((usage, limits), (project_usage, project_limits)) = match (by_model, by_project) {
@@ -250,14 +276,7 @@ impl Monitor {
         };
         let mut daily = daily_quota(&project_usage, &project_limits, true);
         daily.extend(daily_quota(&usage, &limits, false));
-        // A missing series is different from an observed zero. Never fill a gap with local calls.
-        let monthly_queries = monthly
-            .ok()
-            .filter(|rows| !rows.is_empty())
-            .and_then(|rows| {
-                rows.iter()
-                    .try_fold(0_i64, |sum, row| sum.checked_add(row["value"].as_i64()?))
-            });
+        let monthly_queries = monthly.ok();
         let monthly_balance = monthly_queries
             .filter(|&used| used >= 0)
             .map(|used| (FREE_SEARCH_QUERIES_PER_MONTH - used).max(0));

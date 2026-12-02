@@ -91,7 +91,7 @@
       <h2 id="usage-heading">Search grounding</h2>
       <div class="actions"><a href="https://aistudio.google.com/spend" target="_blank" rel="noreferrer">Spending</a><button id="usage-refresh">Refresh</button></div>
     </div>
-    <p id="pricing" hidden>Calculated per project using <a id="pricing-source" target="_blank" rel="noreferrer">Gemini 3+ paid pricing</a>.</p>
+    <p id="pricing" hidden><strong id="server-balance"></strong> <a id="pricing-source" target="_blank" rel="noreferrer">Grounding pricing</a></p>
     <div class="scroll"><table aria-label="Project grounding usage">
       <thead><tr><th>Project</th><th class="num">Free queries left this month</th><th class="num">Queries used this month</th><th class="num">Grounded requests today</th><th class="num">Checked</th><th class="num" id="cost-heading" hidden>Billed cost</th></tr></thead>
       <tbody id="projects"></tbody>
@@ -347,12 +347,13 @@
   function renderUsage(data, projects, reports) {
     const price = data.grounding_pricing;
     $("pricing").hidden = !price;
+    $("server-balance").textContent = Number.isSafeInteger(data.server_queries_left) ? quantity(data.server_queries_left) + " queries left before MCP pauses." : "";
     if (price) $("pricing-source").href = price.source;
     const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style: "currency", currency}).format(amount);
     const billing = data.billing_configured;
     $("cost-heading").hidden = $("spend").hidden = !billing;
     $("cost-heading").textContent = data.period === "all" ? "Billed all time" : "Billed this month";
-    const notes = new Set();
+    const notes = new Set(data.grounding_error ? [data.grounding_error] : []);
     $("projects").replaceChildren();
     for (const project of projects) {
       const report = reports.get(project);

@@ -21,6 +21,7 @@ pub async fn open(dir: &Path) -> Result<SqlitePool> {
         .connect_with(options)
         .await?;
     sqlx::raw_sql("CREATE TABLE IF NOT EXISTS request_history(id INTEGER PRIMARY KEY AUTOINCREMENT,time INTEGER NOT NULL,tool TEXT NOT NULL,ms INTEGER NOT NULL,failed INTEGER NOT NULL,parameters TEXT NOT NULL,response TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS monthly_grounding(month TEXT NOT NULL, project TEXT NOT NULL, reported INTEGER NOT NULL, counted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(month,project));
     CREATE TABLE IF NOT EXISTS key_projects(key_id TEXT PRIMARY KEY,project TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS generation_cost(day TEXT NOT NULL,key_id TEXT NOT NULL,tool TEXT NOT NULL,calls INTEGER NOT NULL,priced INTEGER NOT NULL,token_nanos INTEGER NOT NULL,PRIMARY KEY(day,key_id,tool));
     CREATE INDEX IF NOT EXISTS request_history_time ON request_history(time);
@@ -90,6 +91,45 @@ pub async fn register(db: &SqlitePool, keys: &[Key]) -> Result<()> {
     }
     Ok(())
 }
+pub async fn grounding_remaining(db: &SqlitePool, month: &str) -> Result<i64> {
+    let used: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(max(reported,counted)),0) FROM monthly_grounding WHERE month=?",
+    )
+    .bind(month)
+    .fetch_one(db)
+    .await?;
+    Ok((crate::monitor::FREE_SEARCH_QUERIES_PER_MONTH - used).max(0))
+}
+
+pub async fn reserve_search(db: &SqlitePool, month: &str, project: &str) -> Result<()> {
+    let result = sqlx::query(
+        "UPDATE monthly_grounding SET counted=max(reported,counted)+1 WHERE month=? AND project=?
+        AND (SELECT sum(max(reported,counted)) FROM monthly_grounding WHERE month=?) < ?",
+    )
+    .bind(month)
+    .bind(project)
+    .bind(month)
+    .bind(crate::monitor::FREE_SEARCH_QUERIES_PER_MONTH)
+    .execute(db)
+    .await?;
+    anyhow::ensure!(
+        result.rows_affected() == 1,
+        "Search and fetch paused until the monthly grounding allowance resets"
+    );
+    Ok(())
+}
+
+pub async fn release_search(db: &SqlitePool, month: &str, project: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE monthly_grounding SET counted=max(0,counted-1) WHERE month=? AND project=?",
+    )
+    .bind(month)
+    .bind(project)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub async fn attempt(db: &SqlitePool, day: &str, id: &str, model: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO grounding_usage(day,key_id,model,attempts) VALUES(?,?,?,1)
@@ -105,10 +145,11 @@ pub async fn attempt(db: &SqlitePool, day: &str, id: &str, model: &str) -> Resul
 pub async fn generation(
     db: &SqlitePool,
     day: &str,
-    id: &str,
+    key: &Key,
     model: &str,
     tool: &str,
     v: &Value,
+    reserved_month: Option<&str>,
 ) -> Result<()> {
     let mut tx = db.begin().await?;
     if tool == "search" {
@@ -119,9 +160,19 @@ pub async fn generation(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
+        if let Some(month) = reserved_month {
+            sqlx::query(
+                "UPDATE monthly_grounding SET counted=counted+? WHERE month=? AND project=?",
+            )
+            .bind(queries.len().saturating_sub(1) as i64)
+            .bind(month)
+            .bind(&key.project)
+            .execute(&mut *tx)
+            .await?;
+        }
         let grounded = !list(&grounding["groundingChunks"]).is_empty();
         sqlx::query("UPDATE grounding_usage SET responses=responses+1, grounded=grounded+?,visible_queries=visible_queries+? WHERE day=? AND key_id=? AND model=?")
-            .bind(grounded).bind(queries.len() as i64).bind(day).bind(id).bind(model).execute(&mut *tx).await?;
+            .bind(grounded).bind(queries.len() as i64).bind(day).bind(&key.id).bind(model).execute(&mut *tx).await?;
     }
     // Older databases also have price columns. Only the observed call count is used.
     sqlx::query(
@@ -129,7 +180,7 @@ pub async fn generation(
         ON CONFLICT(day,key_id,tool) DO UPDATE SET calls=calls+1",
     )
     .bind(day)
-    .bind(id)
+    .bind(&key.id)
     .bind(tool)
     .execute(&mut *tx)
     .await?;
