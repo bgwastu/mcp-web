@@ -18,15 +18,26 @@ The app image is `ghcr.io/bgwastu/mcp-web:latest` for Linux amd64 and arm64. To 
 
 ## Gemini keys
 
-Use one key or a comma-separated list in `GEMINI_API_KEY`. For project reporting use `project-a:key1,project-a:key2,project-b:key3`. Search and prompted fetch share a round-robin key pool. A quota response temporarily pauses that model for keys in the same identified project. Prompted fetch tries Gemma 4 31B first, then Google’s latest Flash-Lite if Gemma is unavailable or its answer cannot be verified.
+Start with one key in `GEMINI_API_KEY`. If you add more, separate them with commas. MCP Web takes turns using them. When a model hits its quota, MCP Web tries another available key. For page questions, it tries Gemma first, then Flash-Lite.
 
-The dashboard checks key access against Google and shows observed call counts. Google reports grounding quota and billed costs at the **project** level. Keys in the same project see the same figures. Missing reports appear as unavailable.
+The dashboard shows which keys work and how many calls this server made. Google tracks remaining quota by project. Two keys in the same project share one allowance.
 
-## Optional Google reports
+<details>
+<summary>Show Google’s quota and spending in the dashboard (optional)</summary>
 
-Use one reporting service account across all your Gemini projects. With Compose, place its JSON at `google/credentials.json` beside the Compose file. An attached service account on Google Cloud can also supply credentials. The server uses the project IDs attached to the Gemini keys to select each report.
+1. Label each key with its Google project ID, for example `GEMINI_API_KEY=project-a:key1,project-a:key2,project-b:key3`.
+2. For **quota**, enable the Cloud Monitoring API and give one service account the Monitoring Viewer role on each project. With Compose, save its JSON as `google/credentials.json`. On Google Cloud, you can use an attached service account.
+3. For **spending**, enable a [billing export to BigQuery](https://cloud.google.com/billing/docs/how-to/export-data-bigquery-setup) once per billing account. Set `GOOGLE_BILLING_TABLE` to `project.dataset.table`. Give the service account BigQuery Data Viewer on the dataset and BigQuery Job User on the project containing it.
 
-- **Grounding left today** requires Monitoring Viewer on each Gemini project and the Cloud Monitoring API. The dashboard matches Google's daily limit and usage series since midnight Pacific. Metrics can arrive a few minutes late.
-- **Billed cost** requires a [Cloud Billing export to BigQuery](https://cloud.google.com/billing/docs/how-to/export-data-bigquery-setup). Set `GOOGLE_BILLING_TABLE` to the standard or detailed `project.dataset.table`. Grant the reporting identity BigQuery Data Viewer on the dataset and BigQuery Job User on the query project (the project containing the table). The report sums exported Gemini API costs and credits in the billing currency. The period selector uses the invoice month or all available export history. One export or compatible view can cover multiple Gemini projects.
+Quota works without a billing export. If Google hasn’t reported a figure, the dashboard shows **Unavailable**. You can also check spending directly in [Google AI Studio](https://aistudio.google.com/spend).
 
-Authenticated endpoints include `/usage?period=month|all` for key health and local counters, and `/usage?source=google&project=PROJECT_ID&period=month|all` for Google's figures. The dashboard keeps request logs for seven days. Clearing logs deletes stored requests and responses while preserving usage counters.
+</details>
+
+<details>
+<summary>Usage API and request logs</summary>
+
+Use `/usage?period=month` or `/usage?period=all` for key health and call counts. Add `&source=google&project=PROJECT_ID` for Google’s figures. Spending uses the billing currency and covers the invoice month or the available export history.
+
+Request logs expire after seven days. Clearing them keeps the usage counters.
+
+</details>
