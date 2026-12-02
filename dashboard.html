@@ -27,6 +27,7 @@
   input { min-width: 0; }
   button, select, summary { cursor: pointer; }
   button:hover, summary:hover { background: var(--soft); }
+  button.primary:hover, .seg button[aria-pressed="true"]:hover { color: var(--bg); background: var(--ink); border-color: var(--ink); }
   button:disabled { opacity: .45; cursor: default; }
   .primary, .seg [aria-pressed=true] { color: var(--bg); background: var(--ink); border-color: var(--ink); }
   .link { border-color: transparent; background: transparent; color: var(--muted); }
