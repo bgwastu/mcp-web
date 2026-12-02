@@ -1,27 +1,29 @@
 # MCP Web
 
-A small Rust MCP server for Google grounded web search and reading public pages. Connect to `https://<your-host>/mcp` with an `Authorization: Bearer <MCP_AUTH_TOKEN>` header. The dashboard at `/` shows usage and copies client configuration.
+A small Rust MCP server for Google-grounded web search and reading public pages.
 
-| Tool | Input | Result |
-| --- | --- | --- |
-| `search` | `{"query":"How does Docker Compose wait for a healthy dependency?"}` | Gemini summary with numbered citations. Open the cited pages to check details and differing views. |
-| `fetch` | `{"url":"https://www.postgresql.org/support/versioning/"}` | Page Markdown. |
-| `fetch` with a prompt | Add `"prompt":"When does support for version 18 end?"` | Answer with quotations checked against the page. |
+![MCP Web dashboard with sample data](screenshots/dashboard-demo.jpg)
 
-## Run with Docker Compose
+The dashboard follows your device’s light or dark appearance.
 
-1. Download [compose.yaml](compose.yaml). Set `GEMINI_API_KEY`, `GOOGLE_PROJECT_ID`, and a random `MCP_AUTH_TOKEN` in `.env`.
-2. Run `docker compose pull && docker compose up -d --no-build`.
-3. Point your reverse proxy to port 3000 and open the dashboard.
+## Tools
 
-The app image supports Linux amd64 and arm64 at `ghcr.io/bgwastu/mcp-web:latest`. To build locally, clone this repository and run `docker compose up --build -d`.
+- `search` takes a question and returns a Gemini summary with numbered citations.
+- `fetch` takes a public URL and returns the page as Markdown. Add an optional prompt for an answer grounded in that page.
 
-## Grounding quota and spending
+## Run
 
-MCP Web uses one Gemini API key from one Google Cloud project. Set `GOOGLE_PROJECT_ID` to that project. Search and prompted fetch pause when Google reports no monthly free grounding queries left. The dashboard checks the same project’s usage.
+1. Create one Gemini API key and note its Google Cloud project ID.
+2. Give a service account Monitoring Viewer on that project. Enable the Cloud Monitoring API, then mount its JSON at `google/credentials.json`. On Google Cloud, attach the service account to the server instead.
+3. Set `GEMINI_API_KEY`, `GOOGLE_PROJECT_ID`, and a random `MCP_AUTH_TOKEN` in `.env`.
+4. Run `docker compose pull && docker compose up -d --no-build`, then point your reverse proxy to port 3000.
 
-To show Gemini API spending, set `GOOGLE_BILLING_TABLE` to the standard billing export table. The reporting account needs BigQuery Data Viewer on the dataset, BigQuery Job User on the table’s project, and Billing Viewer on the billing account. Totals include credits and update daily. New exports can take up to five days to appear.
+The dashboard is at `/`; connect an MCP client to `/mcp` with the bearer token. Search and prompted fetch stop when Google reports that the project’s monthly free grounding allowance is used.
 
-To show grounding usage, provide a Google service account at `google/credentials.json` with Monitoring Viewer on the Gemini project and Cloud Monitoring API enabled. On Google Cloud, an attached service account can be used instead.
+To show spending, enable standard Cloud Billing export and set `GOOGLE_BILLING_TABLE` to its `project.dataset.table` name. The image supports Linux amd64 and arm64: `ghcr.io/bgwastu/mcp-web:latest`.
 
-Request logs expire after seven days. Clearing logs does not clear usage counters.
+Request logs expire after seven days. Clearing them keeps usage counts.
+
+Licensed under the [MIT License](LICENSE).
+
+AI-assisted and human-validated
