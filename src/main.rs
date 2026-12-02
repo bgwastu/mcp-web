@@ -112,7 +112,7 @@ struct Search {
 struct Fetch {
     /// Public page to read.
     url: String,
-    /// Optional instruction for extracting facts from this page (up to 2,000 characters).
+    /// Optional question or instruction (up to 2,000 characters). Omit it to read the page as Markdown.
     prompt: Option<String>,
 }
 #[tool_router]
@@ -152,7 +152,7 @@ impl Mcp {
         self.finish("search", json!(args), start, response).await
     }
     #[tool(
-        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown. Add a prompt for an answer with verified quotations and their locations.",
+        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Omit the optional prompt to read the page as Markdown, or supply one for a Markdown answer based on the page.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn fetch(&self, Parameters(args): Parameters<Fetch>) -> CallToolResult {
@@ -167,26 +167,24 @@ impl Mcp {
             );
             self.0.check_grounding().await?;
             let url = reader::source_url(&self.0.reader.http, url.as_str()).await?;
-            let source = url.to_string();
             let page = self
                 .0
                 .pages
-                .try_get_with(source.clone(), async {
+                .try_get_with(url.to_string(), async {
                     self.0.reader.read(url).await.map(Arc::new)
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            match prompt {
-                Some(instruction) => {
+            let content = match prompt {
+                Some(instruction) => ContentBlock::text(
                     self.0
                         .gemini
-                        .extract(&self.0.http, &self.0.db, &source, &page, instruction)
-                        .await
-                }
-                None => Ok(CallToolResult::success(vec![ContentBlock::text(
-                    page.as_str(),
-                )])),
-            }
+                        .extract(&self.0.http, &self.0.db, &page, instruction)
+                        .await?,
+                ),
+                None => ContentBlock::text(page.as_str()),
+            };
+            Ok(CallToolResult::success(vec![content]))
         }
         .await;
         self.finish("fetch", json!(args), start, response).await

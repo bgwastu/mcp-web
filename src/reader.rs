@@ -10,6 +10,46 @@ use std::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+const RENDERED_HTML: &str = r#"(async () => {
+    const status = performance.getEntriesByType('navigation')[0]?.responseStatus || 0;
+    if (status >= 400 || !document.body) return null;
+
+    let root = document.documentElement;
+    if (document.body.classList.contains('notion-body')) {
+        root = document.querySelector('main.notion-frame');
+        const content = root?.querySelector('.notion-page-content');
+        if (!content) {
+            if (location.hostname !== 'app.notion.com') return null;
+            const published = [...document.querySelectorAll('a.notion-link[rel~="noopener"]')]
+                .find(link => link.protocol === 'https:' && link.hostname.endsWith('.notion.site'));
+            return published ? { publishedUrl: published.href } : null;
+        }
+
+        // Synced blocks and database views can appear after the page content mounts.
+        await new Promise(resolve => {
+            const finish = () => {
+                observer.disconnect();
+                clearTimeout(quiet);
+                clearTimeout(deadline);
+                resolve();
+            };
+            const observer = new MutationObserver(() => {
+                clearTimeout(quiet);
+                quiet = setTimeout(finish, 750);
+            });
+            let quiet = setTimeout(finish, 750);
+            const deadline = setTimeout(finish, 2500);
+            observer.observe(content, { childList: true, characterData: true, subtree: true });
+        });
+        if (!content.isConnected) return null;
+    }
+    if (!(root === document.documentElement ? document.body : root).innerText.trim()) return null;
+
+    const page = root.cloneNode(true);
+    page.querySelectorAll('script,style,template,svg,iframe,noscript').forEach(node => node.remove());
+    return { html: page.outerHTML, url: location.href };
+})()"#;
+
 pub struct Reader {
     pub http: Client,
     browser: Client,
@@ -284,11 +324,38 @@ impl Reader {
             let until=Instant::now()+Duration::from_secs(15);
             let result=async{
                 let eval=base.join(&format!("tabs/{id}/evaluate"))?;
+                let mut followed_published_link = false;
                 while Instant::now()<until{
-                    let r=api.post(eval.clone()).timeout(Duration::from_secs(5)).json(&json!({"userId":"mcp-web","expression":"(() => {const status=performance.getEntriesByType('navigation')[0]?.responseStatus || 0; if(status>=400 || !document.body?.innerText.trim())return {};const e=document.documentElement.cloneNode(true);e.querySelectorAll('script,style,template,svg,iframe,noscript').forEach(n=>n.remove());return {html:e.outerHTML,url:location.href};})()"})).send().await?;
-                    if let Ok(v)=json_body(r).await && let Some(html)=v.pointer("/result/html").and_then(Value::as_str){
-                        if let Some(loc)=v.pointer("/result/url").and_then(Value::as_str){Self::validate(&Url::parse(loc)?).await?;}
-                        return markdown(html.to_owned()).await;
+                    let r = api.post(eval.clone())
+                        .timeout(Duration::from_secs(5))
+                        .json(&json!({"userId": "mcp-web", "expression": RENDERED_HTML}))
+                        .send().await?;
+                    if let Ok(v) = json_body(r).await {
+                        let snapshot = &v["result"];
+                        if let Some(html) = snapshot["html"].as_str() {
+                            if let Some(loc) = snapshot["url"].as_str() {
+                                Self::validate(&Url::parse(loc)?).await?;
+                            }
+                            return markdown(html.to_owned()).await;
+                        }
+                        if !followed_published_link
+                            && let Some(link) = snapshot["publishedUrl"].as_str()
+                        {
+                            let published = Url::parse(link)?;
+                            ensure!(
+                                published.scheme() == "https"
+                                    && published.domain().is_some_and(|d| d.ends_with(".notion.site")),
+                                "Invalid published Notion URL"
+                            );
+                            Self::validate(&published).await?;
+                            api.post(base.join(&format!("tabs/{id}/navigate"))?)
+                                .timeout(Duration::from_secs(10))
+                                .json(&json!({"userId": "mcp-web", "url": published.as_str()}))
+                                .send().await?
+                                .error_for_status()?;
+                            followed_published_link = true;
+                            continue;
+                        }
                     }
                     tokio::time::sleep(Duration::from_millis(450)).await;
                 }bail!("Browser could not read this page")
@@ -318,6 +385,11 @@ impl Reader {
     }
 }
 async fn markdown(html: String) -> Result<String> {
+    // Notion's initial HTML can convert to a nonempty title before any page blocks are present.
+    ensure!(
+        !html.contains(r#"<body class="notion-body">"#) || html.contains("notion-page-content"),
+        "Notion content requires browser rendering"
+    );
     tokio::task::spawn_blocking(move || {
         Ok(htmd::HtmlToMarkdown::builder()
             .skip_tags(vec![
@@ -327,4 +399,23 @@ async fn markdown(html: String) -> Result<String> {
             .convert(html.as_str())?)
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::markdown;
+
+    #[tokio::test]
+    async fn notion_shell_requires_rendering() {
+        let shell = r#"<html><head><title>Notion</title></head><body class="notion-body">
+            <noscript>JavaScript must be enabled in order to use Notion.</noscript>
+            <div id="notion-app"></div></body></html>"#;
+        assert!(markdown(shell.to_owned()).await.is_err());
+
+        let page = r#"<main class="notion-frame"><h1>Tasks</h1>
+            <div class="notion-page-content"><p>Keep a daily task list.</p></div></main>"#;
+        let result = markdown(page.to_owned()).await.unwrap();
+        assert!(result.contains("# Tasks"));
+        assert!(result.contains("Keep a daily task list."));
+    }
 }
