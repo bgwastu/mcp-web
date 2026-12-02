@@ -1,6 +1,7 @@
 services:
   mcp-web:
     image: ghcr.io/bgwastu/mcp-web:latest
+    pull_policy: always
     build: .
     entrypoint: ["/bin/sh", "-ec"]
     command:
