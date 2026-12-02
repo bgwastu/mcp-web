@@ -93,16 +93,18 @@
     </div>
     <p id="pricing" hidden><strong id="server-balance"></strong> <a id="pricing-source" target="_blank" rel="noreferrer">Grounding pricing</a></p>
     <div class="scroll"><table aria-label="Project grounding usage">
-      <thead><tr><th>Project</th><th class="num">Free queries left this month</th><th class="num">Queries used this month</th><th class="num">Grounded requests today</th><th class="num">Checked</th><th class="num" id="cost-heading" hidden>Billed cost</th></tr></thead>
+      <thead><tr><th>Project</th><th class="num">Free queries left this month</th><th class="num">Queries used this month</th><th class="num">Grounded requests today</th><th class="num">Checked</th></tr></thead>
       <tbody id="projects"></tbody>
     </table></div>
     <p class="note" id="usage-note" role="status"></p>
+    <div class="bar subhead"><h2>Project spending</h2><select id="spend-period" aria-label="Project spending period"><option value="month">This month</option><option value="all">All time</option></select></div>
+    <div class="scroll"><table aria-label="Project spending"><thead><tr><th>Project</th><th class="num">Total cost</th></tr></thead><tbody id="spending"></tbody></table></div>
+    <p id="spend" aria-live="polite" class="note" hidden></p>
     <div class="bar subhead"><h2>API keys</h2><select id="period" aria-label="Key activity and spending period"><option value="month">This month</option><option value="all">All time</option></select></div>
     <div class="scroll"><table aria-label="Key activity">
       <thead><tr><th>Key ID</th><th>Project</th><th>Status</th><th class="num">Searches</th><th class="num">Prompted fetches</th></tr></thead>
       <tbody id="keys"></tbody>
     </table></div>
-    <p id="spend" aria-live="polite" hidden></p>
   </section>
 
   <section id="history" aria-labelledby="history-heading" hidden>
@@ -203,8 +205,10 @@
     $("auth-status").textContent = message;
     $("keys").replaceChildren();
     $("projects").replaceChildren();
+    $("spending").replaceChildren();
     $("pricing").hidden = true;
-    $("cost-heading").hidden = $("spend").hidden = true;
+    $("cost-heading").hidden = true;
+    $("spend").hidden = true;
     $("spend").textContent = $("usage-note").textContent = "";
     $("forget").hidden = $("result").hidden = true;
     showPanel();
@@ -351,8 +355,8 @@
     if (price) $("pricing-source").href = price.source;
     const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style: "currency", currency}).format(amount);
     const billing = data.billing_configured;
-    $("cost-heading").hidden = $("spend").hidden = !billing;
-    $("cost-heading").textContent = data.period === "all" ? "Billed all time" : "Billed this month";
+    $("cost-heading").hidden = true;
+    $("spend").hidden = !billing;
     const notes = new Set(data.grounding_error ? [data.grounding_error] : []);
     $("projects").replaceChildren();
     for (const project of projects) {
@@ -380,7 +384,6 @@
       const balance = Number.isSafeInteger(month?.free_remaining)
         ? quantity(month.free_remaining) + " / " + quantity(month.free_allowance) : "—";
       const values = [balance, quantity(month?.used), requests.join(", ") || "—", report?.end ? date.format(new Date(report.end)) : "—"];
-      if (billing) values.push(report?.spend ? money(report.spend) : "—");
       for (const value of values) {
         const cell = row.insertCell();
         cell.className = "num";
@@ -389,7 +392,6 @@
       }
       if (report?.quota_error) notes.add(report.quota_error + ".");
       else if (project && data.reporting_connected && report?.monthly_search_queries?.used == null) notes.add("Monthly query usage unavailable for " + project + ".");
-      if (billing && report?.billing_error) notes.add(report.billing_error + ".");
     }
     if (!data.reporting_connected) notes.add("Connect Cloud Monitoring to see project usage.");
     $("keys").replaceChildren();
@@ -402,11 +404,16 @@
         cell.textContent = value;
       }
     }
-    if (billing) {
-      const costs = projects.map(p => reports.get(p)?.spend);
-      const complete = costs.length && costs.every(s => s && s.currency === costs[0]?.currency);
-      $("spend").textContent = complete ? "Total billed " + money({currency:costs[0].currency, amount:costs.reduce((n,s) => n+s.amount,0)}) : "Total billed unavailable";
+    const spendingProjects = [...reports.values()].filter(report => report && (report.spend || report.billing_error));
+    $("spending").replaceChildren();
+    for (const report of spendingProjects) {
+      const row = $("spending").insertRow();
+      row.insertCell().textContent = report.project;
+      row.insertCell().textContent = report.spend ? money(report.spend) : "—";
+      row.lastChild.className = "num";
+      if (report.billing_error) notes.add(report.billing_error + ".");
     }
+    if (billing && !spendingProjects.length) $("spend").textContent = "No project costs reported yet.";
     $("usage-note").textContent = [...notes].join(" ");
   }
 
@@ -420,8 +427,8 @@
     try {
       const data = await (await request("/usage?period=" + period, token, { signal })).json();
       if (!current()) return;
-      const projects = [...new Set(data.keys.filter(k => k.active).map(k => k.project))];
-      const reports = await Promise.all(projects.filter(p => p && data.reporting_connected).map(async project => {
+      const projects = [...new Set(data.keys.filter(k => k.active).map(k => k.project).filter(Boolean))];
+      const quotaReports = await Promise.all(projects.filter(() => data.reporting_connected).map(async project => {
         try {
           const url = "/usage?" + new URLSearchParams({source: "google", project, period});
           return [project, await (await request(url, token, { signal })).json()];
@@ -430,17 +437,27 @@
           return [project, null];
         }
       }));
-      if (current()) renderUsage(data, projects, new Map(reports));
+      let billingReports = [];
+      if (data.billing_configured) {
+        const url = "/usage?" + new URLSearchParams({source: "billing", period});
+        billingReports = (await (await request(url, token, { signal })).json()).projects.map(row => [row.project, row]);
+      }
+      if (current()) renderUsage(data, projects, new Map([...quotaReports, ...billingReports]));
     } catch (error) {
       if (!current()) return;
       $("projects").replaceChildren();
       $("keys").replaceChildren();
+      $("spending").replaceChildren();
       $("spend").hidden = true;
       if (error.status === 401) forget(error.message);
       else $("usage-note").textContent = "Usage unavailable. " + error.message;
     }
   }
-  $("period").onchange = $("usage-refresh").onclick = refreshUsage;
+  $("period").onchange = $("spend-period").onchange = $("usage-refresh").onclick = () => {
+    $("period").value = $("spend-period").value;
+    $("spend-period").value = $("period").value;
+    refreshUsage();
+  };
 
   for (const button of document.querySelectorAll("[data-tool]")) {
     button.onclick = () => {

@@ -20,7 +20,7 @@ The app image is `ghcr.io/bgwastu/mcp-web:latest` for Linux amd64 and arm64. To 
 
 Set `GEMINI_API_KEY` to one key or a comma-separated list. MCP Web shares requests across available keys. Prompted fetches try Gemma first, then Flash-Lite.
 
-The dashboard shows key health and calls. Keys in the same Google project share one grounding quota. Open **Spending** for billed usage in Google AI Studio.
+The dashboard shows key health, grounding quota, and Gemini API spending for every project linked to the billing account.
 
 <details>
 <summary>Show remaining grounding quota</summary>
@@ -36,7 +36,7 @@ Google includes 5,000 search queries per month on the Gemini 3+ paid plan. Each 
 <details>
 <summary>Usage API and request logs</summary>
 
-Use `/usage?period=month` or `/usage?period=all` for key health and call counts. Add `&source=google&project=PROJECT_ID` for Google’s figures. To display billed totals here too, set `GOOGLE_BILLING_TABLE` to an existing [billing export](https://cloud.google.com/billing/docs/how-to/export-data-bigquery-setup) table (`project.dataset.table`). Grant the reporting account BigQuery Data Viewer on the dataset and BigQuery Job User on its project. Totals use the billing currency and cover the invoice month or available export history.
+Use `/usage?period=month` or `/usage?period=all` for key health and call counts. Add `&source=google&project=PROJECT_ID` for quota details. To show project spending, enable standard usage cost export for your billing account and set `GOOGLE_BILLING_TABLE` to its table (`project.dataset.table`) and `GOOGLE_BILLING_ACCOUNT` to the account ID. The reporting account needs BigQuery Data Viewer on the dataset, BigQuery Job User on its project, and Billing Viewer on the account. Exported totals include credits and update daily. New exports can take up to five days to backfill.
 
 Request logs expire after seven days. Clearing them keeps the usage counters.
 

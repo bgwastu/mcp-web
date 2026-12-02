@@ -15,6 +15,7 @@ const SEARCH_USAGE: &str =
 pub struct Monitor {
     provider: Arc<dyn TokenProvider>,
     billing_table: Option<String>,
+    billing_account: Option<String>,
 }
 impl Monitor {
     pub async fn load() -> Result<Option<Self>> {
@@ -35,6 +36,9 @@ impl Monitor {
         let billing_table = env::var("GOOGLE_BILLING_TABLE")
             .ok()
             .filter(|s| !s.is_empty());
+        let billing_account = env::var("GOOGLE_BILLING_ACCOUNT")
+            .ok()
+            .filter(|s| !s.is_empty());
         if let Some(table) = &billing_table {
             ensure!(
                 table.split('.').count() == 3
@@ -48,6 +52,7 @@ impl Monitor {
         Ok(Some(Self {
             provider,
             billing_table,
+            billing_account,
         }))
     }
 
@@ -55,7 +60,46 @@ impl Monitor {
         self.billing_table.is_some()
     }
 
-    async fn spend(&self, http: &Client, project: &str, month: bool) -> Result<Value> {
+    pub async fn billing_projects(&self, http: &Client) -> Result<Vec<String>> {
+        let account = self
+            .billing_account
+            .as_deref()
+            .context("Billing account is not configured")?;
+        let token = self
+            .provider
+            .token(&["https://www.googleapis.com/auth/cloud-platform"])
+            .await?;
+        let url =
+            format!("https://cloudbilling.googleapis.com/v1/billingAccounts/{account}/projects");
+        let mut cursor = String::new();
+        let mut projects = Vec::new();
+        loop {
+            let mut request = http
+                .get(&url)
+                .bearer_auth(token.as_str())
+                .query(&[("pageSize", "100")]);
+            if !cursor.is_empty() {
+                request = request.query(&[("pageToken", cursor.as_str())]);
+            }
+            let page: Value = request.send().await?.error_for_status()?.json().await?;
+            projects.extend(
+                list(&page["projectBillingInfo"])
+                    .iter()
+                    .filter_map(|item| item["projectId"].as_str())
+                    .map(str::to_owned),
+            );
+            cursor = page["nextPageToken"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        Ok(projects)
+    }
+
+    pub async fn spend(&self, http: &Client, project: &str, month: bool) -> Result<Value> {
         let table = self
             .billing_table
             .as_ref()
@@ -66,12 +110,12 @@ impl Monitor {
             .token(&["https://www.googleapis.com/auth/cloud-platform"])
             .await?;
         let period = if month {
-            "AND invoice.month=FORMAT_DATE('%Y%m',CURRENT_DATE('America/Los_Angeles'))"
+            "AND usage_start_time >= TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), MONTH, 'America/Los_Angeles')"
         } else {
             ""
         };
         let query = format!(
-            "SELECT currency, SUM(CAST(cost AS NUMERIC) + IFNULL((SELECT SUM(CAST(c.amount AS NUMERIC)) FROM UNNEST(credits) c),0)) FROM `{table}` WHERE project.id=@project AND service.id='AEFD-7695-64FA' {period} GROUP BY currency"
+            "SELECT currency, SUM(CAST(cost AS NUMERIC) + IFNULL((SELECT SUM(CAST(c.amount AS NUMERIC)) FROM UNNEST(credits) c),0)) FROM `{table}` WHERE project.id=@project {period} GROUP BY currency"
         );
         let body = json!({"query":query,"useLegacySql":false,"parameterMode":"NAMED","timeoutMs":20000,
             "queryParameters":[{"name":"project","parameterType":{"type":"STRING"},"parameterValue":{"value":project}}]});
@@ -90,22 +134,34 @@ impl Monitor {
             data["jobComplete"] == true && data["pageToken"].is_null(),
             "Billing report pending"
         );
+        let rows = list(&data["rows"]);
+        if rows.is_empty() {
+            return Ok(json!({"amount":0,"currency":"IDR"}));
+        }
+        let mut currencies = std::collections::BTreeMap::<String, f64>::new();
+        for row in rows {
+            let cells = &row["f"];
+            let currency = cells[0]["v"].as_str().context("Missing billing currency")?;
+            let amount = cells[1]["v"]
+                .as_str()
+                .context("Missing billed cost")?
+                .parse::<f64>()?;
+            *currencies.entry(currency.to_owned()).or_default() += amount;
+        }
         ensure!(
-            list(&data["rows"]).len() == 1,
-            "No single billing currency reported for this period"
+            currencies.len() == 1,
+            "Multiple billing currencies reported"
         );
-        let cells = &data["rows"][0]["f"];
-        let currency = cells[0]["v"].as_str().context("Missing billing currency")?;
-        let amount = cells[1]["v"]
-            .as_str()
-            .context("Missing billed cost")?
-            .parse::<f64>()?;
+        let (currency, amount) = currencies
+            .into_iter()
+            .next()
+            .context("Missing billing total")?;
         Ok(json!({"amount":amount,"currency":currency}))
     }
 
     pub async fn report(&self, http: &Client, project: &str, month: bool) -> Value {
-        let (quota, spend) =
-            tokio::join!(self.read(http, project), self.spend(http, project, month));
+        let quota = self.read(http, project).await;
+        let spend = self.spend(http, project, month).await;
         let mut data = quota.unwrap_or_else(|error| {
             let reason = match error
                 .downcast_ref::<reqwest::Error>()

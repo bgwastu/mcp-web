@@ -353,6 +353,55 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
             )
             .into_response()
         }
+        "billing" => {
+            let Some(monitor) = &app.monitor else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            if !monitor.has_billing() {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let projects = match monitor.billing_projects(&app.http).await {
+                Ok(projects) => projects,
+                Err(error) => {
+                    eprintln!("billing project list: {error:#}");
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error":"Billing projects unavailable"})),
+                    )
+                        .into_response();
+                }
+            };
+            let mut projects: std::collections::BTreeSet<String> = projects.into_iter().collect();
+            projects.extend(
+                app.gemini
+                    .keys
+                    .iter()
+                    .map(|key| key.project.clone())
+                    .filter(|project| !project.is_empty()),
+            );
+            let period = !all_time;
+            let rows = futures_util::stream::iter(projects)
+                .map(|project| {
+                    let monitor = &monitor;
+                    let http = &app.http;
+                    async move {
+                        let spend = monitor.spend(http, &project, period).await;
+                        (project, spend)
+                    }
+                })
+                .buffer_unordered(8)
+                .map(|(project, result)| match result {
+                    Ok(spend) => json!({"project":project,"spend":spend}),
+                    Err(error) => {
+                        eprintln!("billing report for {project}: {error:#}");
+                        json!({"project":project,"billing_error":"Billing data not available yet"})
+                    }
+                })
+                .collect::<Vec<_>>()
+                .await;
+            Json(json!({"period":if all_time {"all"} else {"month"},"projects":rows}))
+                .into_response()
+        }
         _ => StatusCode::BAD_REQUEST.into_response(),
     }
 }
