@@ -102,7 +102,37 @@ impl Monitor {
         Ok(projects)
     }
 
-    pub async fn spend(&self, http: &Client, project: &str, month: bool) -> Result<Value> {
+    async fn billing_currency(&self, http: &Client) -> Result<String> {
+        let account = self
+            .billing_account
+            .as_deref()
+            .context("Use a standard Cloud Billing export table name")?;
+        let token = self
+            .provider
+            .token(&["https://www.googleapis.com/auth/cloud-platform"])
+            .await?;
+        let account: Value = http
+            .get(format!(
+                "https://cloudbilling.googleapis.com/v1/billingAccounts/{account}"
+            ))
+            .bearer_auth(token.as_str())
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(account["currencyCode"]
+            .as_str()
+            .context("Billing currency unavailable")?
+            .to_owned())
+    }
+
+    pub async fn spending(
+        &self,
+        http: &Client,
+        projects: &[String],
+        month: bool,
+    ) -> Result<Vec<Value>> {
         let table = self
             .billing_table
             .as_ref()
@@ -118,10 +148,14 @@ impl Monitor {
             ""
         };
         let query = format!(
-            "SELECT currency, SUM(CAST(cost AS NUMERIC) + IFNULL((SELECT SUM(CAST(c.amount AS NUMERIC)) FROM UNNEST(credits) c),0)) FROM `{table}` WHERE project.id=@project {period} GROUP BY currency"
+            "SELECT project.id, currency, SUM(CAST(cost AS NUMERIC) + IFNULL((SELECT SUM(CAST(c.amount AS NUMERIC)) FROM UNNEST(credits) c),0)) FROM `{table}` WHERE project.id IN UNNEST(@projects) {period} GROUP BY project.id, currency"
         );
+        let project_values: Vec<_> = projects
+            .iter()
+            .map(|project| json!({"value":project}))
+            .collect();
         let body = json!({"query":query,"useLegacySql":false,"parameterMode":"NAMED","timeoutMs":20000,
-            "queryParameters":[{"name":"project","parameterType":{"type":"STRING"},"parameterValue":{"value":project}}]});
+            "queryParameters":[{"name":"projects","parameterType":{"type":"ARRAY","arrayType":{"type":"STRING"}},"parameterValue":{"arrayValues":project_values}}]});
         let data: Value = http
             .post(format!(
                 "https://bigquery.googleapis.com/bigquery/v2/projects/{job_project}/queries"
@@ -137,35 +171,32 @@ impl Monitor {
             data["jobComplete"] == true && data["pageToken"].is_null(),
             "Billing report pending"
         );
-        let rows = list(&data["rows"]);
-        if rows.is_empty() {
-            return Ok(json!({"amount":0,"currency":"IDR"}));
-        }
-        let mut currencies = std::collections::BTreeMap::<String, f64>::new();
-        for row in rows {
+        let currency = self.billing_currency(http).await?;
+        let mut totals = projects
+            .iter()
+            .map(|project| (project.clone(), 0_f64))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for row in list(&data["rows"]) {
             let cells = &row["f"];
-            let currency = cells[0]["v"].as_str().context("Missing billing currency")?;
-            let amount = cells[1]["v"]
+            let project = cells[0]["v"].as_str().context("Missing billing project")?;
+            let row_currency = cells[1]["v"].as_str().context("Missing billing currency")?;
+            ensure!(
+                row_currency == currency,
+                "Billing project currency mismatch"
+            );
+            let amount = cells[2]["v"]
                 .as_str()
                 .context("Missing billed cost")?
                 .parse::<f64>()?;
-            *currencies.entry(currency.to_owned()).or_default() += amount;
+            *totals
+                .get_mut(project)
+                .context("Unexpected billing project")? += amount;
         }
-        ensure!(
-            currencies.len() == 1,
-            "Multiple billing currencies reported"
-        );
-        let (currency, amount) = currencies
-            .into_iter()
-            .next()
-            .context("Missing billing total")?;
-        Ok(json!({"amount":amount,"currency":currency}))
+        Ok(totals.into_iter().map(|(project, amount)| json!({"project":project,"spend":{"amount":amount,"currency":currency}})).collect())
     }
 
-    pub async fn report(&self, http: &Client, project: &str, month: bool) -> Value {
-        let quota = self.read(http, project).await;
-        let spend = self.spend(http, project, month).await;
-        let mut data = quota.unwrap_or_else(|error| {
+    pub async fn report(&self, http: &Client, project: &str) -> Value {
+        self.read(http, project).await.unwrap_or_else(|error| {
             let reason = match error
                 .downcast_ref::<reqwest::Error>()
                 .and_then(|e| e.status())
@@ -176,18 +207,7 @@ impl Monitor {
                 _ => "Cloud Monitoring unavailable",
             };
             json!({"project":project,"daily":[],"quota_error":reason})
-        });
-        match spend {
-            Ok(value) => data["spend"] = value,
-            Err(_) => {
-                data["billing_error"] = json!(if self.billing_table.is_none() {
-                    "Billing export not configured"
-                } else {
-                    "Billing data unavailable for this project and period"
-                })
-            }
-        }
-        data
+        })
     }
 
     pub fn window() -> (String, String, String) {

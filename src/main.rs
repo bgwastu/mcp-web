@@ -345,10 +345,7 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
             }
             Json(
                 app.reports
-                    .get_with(
-                        (project.to_owned(), all_time),
-                        m.report(&app.http, project, !all_time),
-                    )
+                    .get_with((project.to_owned(), all_time), m.report(&app.http, project))
                     .await,
             )
             .into_response()
@@ -379,26 +376,14 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
                     .map(|key| key.project.clone())
                     .filter(|project| !project.is_empty()),
             );
-            let period = !all_time;
-            let rows = futures_util::stream::iter(projects)
-                .map(|project| {
-                    let monitor = &monitor;
-                    let http = &app.http;
-                    async move {
-                        let spend = monitor.spend(http, &project, period).await;
-                        (project, spend)
-                    }
-                })
-                .buffer_unordered(8)
-                .map(|(project, result)| match result {
-                    Ok(spend) => json!({"project":project,"spend":spend}),
-                    Err(error) => {
-                        eprintln!("billing report for {project}: {error:#}");
-                        json!({"project":project,"billing_error":"Billing data not available yet"})
-                    }
-                })
-                .collect::<Vec<_>>()
-                .await;
+            let projects = projects.into_iter().collect::<Vec<_>>();
+            let rows = match monitor.spending(&app.http, &projects, !all_time).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    eprintln!("billing report: {error:#}");
+                    projects.iter().map(|project| json!({"project":project,"billing_error":"Billing data not available yet"})).collect()
+                }
+            };
             Json(json!({"period":if all_time {"all"} else {"month"},"projects":rows}))
                 .into_response()
         }
