@@ -30,7 +30,7 @@ services:
     volumes:
       - data:/data
       - browser-auth:/run/browser-auth
-      - ./google:/run/google:ro
+      - ${GOOGLE_CREDENTIALS_DIR:-./google}:/run/google:ro
     healthcheck:
       test: [CMD, curl, -fsS, --noproxy, "*", http://127.0.0.1:3000/health]
       interval: 5s

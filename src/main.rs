@@ -244,6 +244,8 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
         "local" => match db::usage(&app.db, &app.gemini.keys, all_time).await {
             Ok(mut v) => {
                 v["reporting_connected"] = json!(app.monitor.is_some());
+                v["billing_configured"] =
+                    json!(app.monitor.as_ref().is_some_and(Monitor::has_billing));
                 let shared = &app;
                 let checks = futures_util::stream::iter(0..app.gemini.keys.len())
                     .map(|i| async move {

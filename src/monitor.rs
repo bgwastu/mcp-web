@@ -45,6 +45,10 @@ impl Monitor {
         }))
     }
 
+    pub fn has_billing(&self) -> bool {
+        self.billing_table.is_some()
+    }
+
     async fn spend(&self, http: &Client, project: &str, month: bool) -> Result<Value> {
         let table = self
             .billing_table
@@ -96,9 +100,18 @@ impl Monitor {
     pub async fn report(&self, http: &Client, project: &str, month: bool) -> Value {
         let (quota, spend) =
             tokio::join!(self.read(http, project), self.spend(http, project, month));
-        let mut data = quota.unwrap_or_else(
-            |_| json!({"project":project,"daily":[],"quota_error":"Cloud Monitoring unavailable"}),
-        );
+        let mut data = quota.unwrap_or_else(|error| {
+            let reason = match error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(|e| e.status())
+            {
+                Some(reqwest::StatusCode::FORBIDDEN) => {
+                    "Check Monitoring Viewer access and the Cloud Monitoring API for this project"
+                }
+                _ => "Cloud Monitoring unavailable",
+            };
+            json!({"project":project,"daily":[],"quota_error":reason})
+        });
         match spend {
             Ok(value) => data["spend"] = value,
             Err(_) => {
@@ -120,7 +133,7 @@ impl Monitor {
             .context("Monitoring authentication failed")?;
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
         let start = db::start_of_day().to_rfc3339_opts(SecondsFormat::Secs, true);
-        let series = |kind: &'static str| {
+        let series = |metric: &'static str, resource: &'static str, selector: &'static str| {
             let token = token.clone();
             let now = &now;
             let start = &start;
@@ -128,7 +141,7 @@ impl Monitor {
                 let mut rows = Vec::new();
                 let mut cursor = String::new();
                 let filter = format!(
-                    "metric.type = \"generativelanguage.googleapis.com/quota/generate_content_search_request_usage/{kind}\" AND resource.type = \"generativelanguage.googleapis.com/Location\" AND project = \"{project}\""
+                    "metric.type = \"{metric}\" AND resource.type = \"{resource}\" AND project = \"{project}\"{selector}"
                 );
                 let url =
                     format!("https://monitoring.googleapis.com/v3/projects/{project}/timeSeries");
@@ -142,13 +155,7 @@ impl Monitor {
                     if !cursor.is_empty() {
                         req = req.query(&[("pageToken", &cursor)]);
                     }
-                    let resp = req.send().await?;
-                    ensure!(
-                        resp.status().is_success(),
-                        "Cloud Monitoring returned HTTP {}",
-                        resp.status()
-                    );
-                    let body: Value = resp.json().await?;
+                    let body: Value = req.send().await?.error_for_status()?.json().await?;
                     ensure!(
                         list(&body["executionErrors"]).is_empty(),
                         "Cloud Monitoring reported incomplete data"
@@ -161,10 +168,10 @@ impl Monitor {
                                 .parse::<i64>()
                                 .ok()
                         });
-                        let n = if kind == "usage" {
-                            values.reduce(|a, b| a + b)
-                        } else {
+                        let n = if metric.ends_with("/limit") {
                             values.into_iter().next()
+                        } else {
+                            values.reduce(|a, b| a + b)
                         };
                         rows.push(json!({"labels":s["metric"]["labels"],"resource":s["resource"]["labels"],"value":n,"latest_point":points.first().map(|p|&p["interval"]["endTime"])}));
                     }
@@ -179,36 +186,86 @@ impl Monitor {
                 Ok::<_, anyhow::Error>(rows)
             }
         };
-        let (usage, limits) = tokio::try_join!(series("usage"), series("limit"))?;
-        let mut daily = Vec::new();
-        for limit in &limits {
-            let labels = &limit["labels"];
-            let name = labels["limit_name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if !(name.contains("day") || name.contains("daily")) {
-                continue;
+        let model = "generativelanguage.googleapis.com/Location";
+        let selector = " AND resource.labels.service = \"generativelanguage.googleapis.com\" AND metric.labels.quota_metric = \"generativelanguage.googleapis.com/search_grounding_request_per_project_per_day\"";
+        let (by_model, by_project) = tokio::join!(
+            async {
+                tokio::try_join!(
+                    series(
+                        "generativelanguage.googleapis.com/quota/generate_content_search_request_usage/usage",
+                        model,
+                        ""
+                    ),
+                    series(
+                        "generativelanguage.googleapis.com/quota/generate_content_search_request_usage/limit",
+                        model,
+                        ""
+                    )
+                )
+            },
+            async {
+                tokio::try_join!(
+                    series(
+                        "serviceruntime.googleapis.com/quota/rate/net_usage",
+                        "consumer_quota",
+                        selector
+                    ),
+                    series(
+                        "serviceruntime.googleapis.com/quota/limit",
+                        "consumer_quota",
+                        selector
+                    )
+                )
             }
-            let Some(max) = limit["value"].as_i64().filter(|n| *n >= 0) else {
-                continue;
-            };
-            let used = usage
-                .iter()
-                .filter(|row| {
-                    row["resource"] == limit["resource"]
-                        && labels.as_object().is_some_and(|dims| {
-                            dims.iter().all(|(k, v)| row["labels"].get(k) == Some(v))
-                        })
-                })
-                .filter_map(|row| row["value"].as_i64())
-                .reduce(|a, b| a + b);
-            if let Some(used) = used {
-                daily.push(json!({"labels":labels,"resource":limit["resource"],"limit":max,"used":used,"remaining":(max-used).max(0)}));
-            }
-        }
+        );
+        // Either Google metric can be absent for a project. Keep the other report available.
+        let ((usage, limits), (project_usage, project_limits)) = match (by_model, by_project) {
+            (Err(e), Err(_)) => return Err(e),
+            (a, b) => (a.unwrap_or_default(), b.unwrap_or_default()),
+        };
+        let mut daily = daily_quota(&project_usage, &project_limits, true);
+        daily.extend(daily_quota(&usage, &limits, false));
         Ok(
             json!({"source":"google_cloud_monitoring","project":project,"start":start,"end":now,"metric":"generate_content_search_request_usage","usage_series":usage,"limit_series":limits,"daily":daily}),
         )
     }
+}
+
+fn daily_quota(usage: &[Value], limits: &[Value], project_wide: bool) -> Vec<Value> {
+    let mut daily = Vec::new();
+    for limit in limits {
+        let labels = &limit["labels"];
+        let name = labels["limit_name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if project_wide && name != "searchgroundingrequestsperprojectperday"
+            || !(name.contains("day") || name.contains("daily"))
+        {
+            continue;
+        }
+        let Some(cap) = limit["value"].as_i64().filter(|n| *n >= -1) else {
+            continue;
+        };
+        let used = usage
+            .iter()
+            .filter(|row| {
+                row["resource"] == limit["resource"]
+                    && labels.as_object().is_some_and(|dims| {
+                        dims.iter().all(|(k, v)| {
+                            // Service Runtime's usage series omits the limit name.
+                            (project_wide && k == "limit_name") || row["labels"].get(k) == Some(v)
+                        })
+                    })
+            })
+            .filter_map(|row| row["value"].as_i64())
+            .reduce(|a, b| a + b);
+        if let Some(used) = used {
+            let unlimited = cap == i64::MAX || cap == -1;
+            let finite = (!unlimited).then_some(cap);
+            daily.push(json!({"scope": if project_wide {"project"} else {"model"}, "resource":limit["resource"], "labels":labels,
+                "used":used,"limit":finite,"remaining":finite.map(|n|(n-used).max(0)),"unlimited":unlimited}));
+        }
+    }
+    daily
 }

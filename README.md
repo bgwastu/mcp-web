@@ -18,25 +18,25 @@ The app image is `ghcr.io/bgwastu/mcp-web:latest` for Linux amd64 and arm64. To 
 
 ## Gemini keys
 
-Start with one key in `GEMINI_API_KEY`. If you add more, separate them with commas. MCP Web takes turns using them. When a model hits its quota, MCP Web tries another available key. For page questions, it tries Gemma first, then Flash-Lite.
+Set `GEMINI_API_KEY` to one key or a comma-separated list. MCP Web shares requests across available keys. Prompted fetches try Gemma first, then Flash-Lite.
 
-The dashboard shows which keys work and how many calls this server made. Google tracks remaining quota by project. Two keys in the same project share one allowance.
+The dashboard shows key health and calls. Keys in the same Google project share one grounding quota. Open **Spending in Google AI Studio** for billed usage.
 
 <details>
-<summary>Show Google’s quota and spending in the dashboard (optional)</summary>
+<summary>Show remaining grounding quota</summary>
 
-1. Label each key with its Google project ID, for example `GEMINI_API_KEY=project-a:key1,project-a:key2,project-b:key3`.
-2. For **quota**, enable the Cloud Monitoring API and give one service account the Monitoring Viewer role on each project. With Compose, save its JSON as `google/credentials.json`. On Google Cloud, you can use an attached service account.
-3. For **spending**, enable a [billing export to BigQuery](https://cloud.google.com/billing/docs/how-to/export-data-bigquery-setup) once per billing account. Set `GOOGLE_BILLING_TABLE` to `project.dataset.table`. Give the service account BigQuery Data Viewer on the dataset and BigQuery Job User on the project containing it.
+1. [Create one service account](https://console.cloud.google.com/iam-admin/serviceaccounts). With Docker Compose, download its JSON key and save it as `google/credentials.json`. On Google Cloud you can attach the service account to the server instead.
+2. In each Gemini project, [enable Cloud Monitoring](https://console.cloud.google.com/apis/library/monitoring.googleapis.com) and [grant that account Monitoring Viewer](https://console.cloud.google.com/iam-admin/iam). Use the same service account email even if another Google account owns the project.
+3. Label the keys with their owning project IDs, for example `GEMINI_API_KEY=project-a:key1,project-a:key2,project-b:key3`, and run `docker compose up -d --force-recreate mcp-web camofox`.
 
-Quota works without a billing export. If Google hasn’t reported a figure, the dashboard shows **Unavailable**. You can also check spending directly in [Google AI Studio](https://aistudio.google.com/spend).
+Open or refresh the dashboard to see how many grounding requests Google recorded today. **No cap reported** means Google lists that quota as unlimited. **View all Google quotas** opens the project’s other limits, including model-specific caps.
 
 </details>
 
 <details>
 <summary>Usage API and request logs</summary>
 
-Use `/usage?period=month` or `/usage?period=all` for key health and call counts. Add `&source=google&project=PROJECT_ID` for Google’s figures. Spending uses the billing currency and covers the invoice month or the available export history.
+Use `/usage?period=month` or `/usage?period=all` for key health and call counts. Add `&source=google&project=PROJECT_ID` for Google’s figures. To display billed totals here too, set `GOOGLE_BILLING_TABLE` to an existing [billing export](https://cloud.google.com/billing/docs/how-to/export-data-bigquery-setup) table (`project.dataset.table`). Grant the reporting account BigQuery Data Viewer on the dataset and BigQuery Job User on its project. Totals use the billing currency and cover the invoice month or available export history.
 
 Request logs expire after seven days. Clearing them keeps the usage counters.
 

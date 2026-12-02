@@ -68,6 +68,8 @@
   select { padding: 5px 8px; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
   .table-scroll { overflow-x: auto; }
   #key-table { min-width: 580px; font-variant-numeric: tabular-nums; }
+  #keys td { vertical-align: top; white-space: pre-line; }
+  #keys td div { color: var(--muted); font-size: 12px; margin-top: 3px; }
   #spend { font-size: 22px; margin: 10px 0 0; }
   #usage-note { margin: 8px 0; }
   #more { margin-top: 10px; }
@@ -121,16 +123,17 @@
 
   <section id="usage" aria-labelledby="usage-heading" hidden>
     <div class="bar">
-      <h2 id="usage-heading">Gemini keys</h2>
+      <h2 id="usage-heading">Gemini projects and keys</h2>
       <div class="usage-controls">
-        <label for="period">Spending period</label>
+        <label for="period">Period</label>
         <select id="period"><option value="month">This month</option><option value="all">All time</option></select>
         <button id="usage-refresh" type="button">Refresh</button>
       </div>
     </div>
-    <p id="spend" aria-live="polite"></p>
+    <p id="spend" aria-live="polite" hidden></p>
+    <a href="https://aistudio.google.com/spend" target="_blank" rel="noreferrer">Open spending in Google AI Studio</a>
     <div class="table-scroll"><table id="key-table">
-      <thead><tr><th>Key ID</th><th>Status</th><th>Project</th><th>Searches</th><th>Prompted fetches</th><th>Project grounding left today</th><th>Project billed cost</th></tr></thead>
+      <thead><tr><th>Project and keys</th><th>Daily grounding quota</th><th>Last checked</th><th id="cost-heading" hidden>Billed cost</th></tr></thead>
       <tbody id="keys"></tbody>
     </table></div>
     <p id="usage-note" class="muted" role="status"></p>
@@ -201,6 +204,7 @@
     $("auth").hidden = false;
     $("auth-status").textContent = message;
     $("keys").replaceChildren();
+    $("cost-heading").hidden = $("spend").hidden = true;
     $("spend").textContent = $("usage-note").textContent = "";
     $("forget").hidden = $("usage").hidden = $("history").hidden = $("result").hidden = true;
     $("token").value = $("status").textContent = $("result").textContent = "";
@@ -345,7 +349,12 @@
     try {
       const data = await (await request("/usage?period=" + period, token, { signal })).json();
       if (!current()) return;
-      const projects = [...new Set(data.keys.filter(k => k.active).map(k => k.project))];
+      const groups = new Map();
+      for (const key of data.keys) {
+        if (!groups.has(key.project)) groups.set(key.project, []);
+        groups.get(key.project).push(key);
+      }
+      const projects = [...groups.keys()].filter(p => groups.get(p).some(k => k.active));
       const reports = new Map(await Promise.all(projects.filter(p => p && data.reporting_connected).map(async p => {
         try {
           const report = await request("/usage?" + new URLSearchParams({ source: "google", project: p, period }), token, { signal });
@@ -353,29 +362,48 @@
         } catch { return [p, null]; }
       })));
       if (!current()) return;
-      const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style:"currency",currency}).format(amount);
+      const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style: "currency", currency}).format(amount);
+      $("cost-heading").hidden = $("spend").hidden = !data.billing_configured;
       const costs = projects.map(p => reports.get(p)?.spend);
       const complete = costs.length && costs.every(s => s && s.currency === costs[0]?.currency);
       $("spend").textContent = complete ? "Billed total " + money({currency:costs[0].currency, amount:costs.reduce((n,s) => n+s.amount,0)}) : "Billed total unavailable";
       const rows = document.createDocumentFragment();
-      for (const k of data.keys) {
+      const notes = new Set();
+      for (const [project, keys] of groups) {
         const row = document.createElement("tr");
-        const report = reports.get(k.project);
-        const daily = report?.daily?.map(q => q.remaining.toLocaleString() + " / " + q.limit.toLocaleString() + (q.labels?.model ? " · " + q.labels.model : ""));
-        for (const value of [k.key_id, k.status, k.project || "Unassigned", k.searches, k.extractions,
-          daily?.length ? daily.join(", ") : "Unavailable", report?.spend ? money(report.spend) : "Unavailable"]) {
-          row.insertCell().textContent = value;
+        const cell = row.insertCell();
+        const heading = document.createElement("strong");
+        heading.textContent = project || "Unassigned keys";
+        cell.append(heading);
+        for (const k of keys) {
+          const line = document.createElement("div");
+          line.textContent = [k.key_id, k.status, k.searches + " searches", k.extractions + " prompted fetches"].join(" · ");
+          cell.append(line);
         }
+        const report = reports.get(project);
+        const daily = report?.daily?.map(q => {
+          const scope = q.scope === "project" ? "Project" : q.labels?.model || "Model";
+          const left = q.unlimited ? "No cap reported" : q.remaining == null ? "Limit unavailable" : q.remaining.toLocaleString() + " of " + q.limit.toLocaleString() + " left";
+          return scope + " · " + q.used.toLocaleString() + " used · " + left;
+        });
+        const quota = row.insertCell();
+        quota.textContent = daily?.length ? daily.join("\n") : report?.quota_error || (report?.end ? "No daily quota reported" : "Unavailable");
+        if (project) {
+          const link = document.createElement("a");
+          link.href = "https://console.cloud.google.com/apis/api/generativelanguage.googleapis.com/quotas?" + new URLSearchParams({project});
+          link.textContent = "View all Google quotas";
+          link.target = "_blank";
+          link.rel = "noreferrer";
+          quota.append(document.createElement("br"), link);
+        }
+        row.insertCell().textContent = report?.end ? date.format(new Date(report.end)) : "—";
+        if (data.billing_configured) row.insertCell().textContent = report?.spend ? money(report.spend) : "Unavailable";
+        if (data.billing_configured && report?.billing_error) notes.add(report.billing_error + ".");
         rows.append(row);
       }
       $("keys").replaceChildren(rows);
-      const notes = new Set(["Search and fetch counts cover this server. Google reports quota and billed costs per project. Each project is counted once in the total."]);
-      if (!data.reporting_connected) notes.add("Connect a Google reporting identity for quota and billing.");
-      if (projects.includes("")) notes.add("Set the project ID for each key to read its reports.");
-      for (const report of reports.values()) {
-        if (report?.billing_error) notes.add(report.billing_error + ".");
-        if (report?.quota_error) notes.add(report.quota_error + ".");
-      }
+      if (!data.reporting_connected) notes.add("Add the read-only service account to see grounding quota.");
+      if (groups.has("")) notes.add("Set each unassigned key’s project ID in GEMINI_API_KEY to see its quota.");
       $("usage-note").textContent = [...notes].join(" ");
     } catch (error) {
       if (!current()) return;
