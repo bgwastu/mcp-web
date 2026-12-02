@@ -33,8 +33,7 @@
   .link { border-color: transparent; background: transparent; color: var(--muted); }
   a { color: var(--ink); text-underline-offset: 3px; }
   :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
-  #pricing { margin: 6px 0 12px; }
-  #pricing, .actions, .muted, .note, th, caption { color: var(--muted); font-size: 13px; }
+  .actions, .muted, .note, th, caption { color: var(--muted); font-size: 13px; }
   .note:not(:empty) { margin-top: 10px; }
   .scroll { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
@@ -43,10 +42,10 @@
   .num { text-align: right; }
   table :is(th,td):last-child { padding-right: 0; }
   .project { overflow-wrap: anywhere; }
-  .subhead { margin: 30px 0 10px; }
   .usage-card { margin-top: 12px; padding: 16px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
   .project-name { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
-  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 18px; margin-top: 14px; }
+  .project-meta { display: flex; align-items: center; gap: 12px; }
+  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 18px; margin-top: 14px; }
   .metric span, .metric strong { display: block; }
   .metric span { color: var(--muted); font-size: 13px; }
   .metric strong { margin-top: 3px; font-size: 19px; font-weight: 620; font-variant-numeric: tabular-nums; }
@@ -90,24 +89,20 @@
 
   <section id="usage" aria-labelledby="usage-heading" hidden>
     <div class="bar">
-      <h2 id="usage-heading">Search grounding</h2>
+      <h2 id="usage-heading">Usage</h2>
       <div class="actions"><select id="period" aria-label="Usage period"><option value="month">This month</option><option value="all">All time</option></select><button id="usage-refresh">Refresh</button></div>
     </div>
-    <p id="pricing" class="note" hidden><a id="pricing-source" target="_blank" rel="noreferrer">Grounding pricing</a></p>
     <div class="usage-card">
-      <div class="project-name"><a id="project-link"></a><span id="checked"></span></div>
+      <div class="project-name"><a id="project-link"></a><div class="project-meta"><span>API key</span><span id="key-status" class="key-state">Checking</span><span id="checked"></span></div></div>
       <div class="metrics">
         <div class="metric"><span>Free queries left this month</span><strong id="quota-left">—</strong></div>
         <div class="metric"><span>Queries used this month</span><strong id="quota-used">—</strong></div>
         <div class="metric"><span>Grounded requests today</span><strong id="grounded-today">—</strong></div>
         <div class="metric" id="spending-metric"><span>Project spending</span><strong id="project-spend">—</strong></div>
+        <div class="metric"><span>Searches</span><strong id="search-count">—</strong></div>
+        <div class="metric"><span>Prompted fetches</span><strong id="fetch-count">—</strong></div>
       </div>
-    </div>
-    <p class="note" id="usage-note" role="status"></p>
-    <div class="bar subhead"><h2>Gemini API key</h2><span id="key-status" class="key-state">Checking</span></div>
-    <div class="metrics">
-      <div class="metric"><span>Searches</span><strong id="search-count">—</strong></div>
-      <div class="metric"><span>Prompted fetches</span><strong id="fetch-count">—</strong></div>
+      <p class="note" id="usage-note" role="status"></p>
     </div>
   </section>
 
@@ -207,7 +202,6 @@
     token = "";
     $("auth").hidden = false;
     $("auth-status").textContent = message;
-    $("pricing").hidden = true;
     $("quota-left").textContent = $("quota-used").textContent = $("grounded-today").textContent = $("project-spend").textContent = "—";
     $("search-count").textContent = $("fetch-count").textContent = "—";
     $("key-status").textContent = "Checking";
@@ -351,9 +345,6 @@
   const quantity = n => Number.isSafeInteger(n) ? count.format(n) : "—";
 
   function renderUsage(data, project, report) {
-    const price = data.grounding_pricing;
-    $("pricing").hidden = !price;
-    if (price) $("pricing-source").href = price.source;
     const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style: "currency", currency}).format(amount);
     const notes = new Set(data.grounding_error ? [data.grounding_error] : []);
     const projectLink = $("project-link");
