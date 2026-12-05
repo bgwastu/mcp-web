@@ -9,7 +9,9 @@ The dashboard follows your device’s light or dark appearance.
 ## Tools
 
 - `search` takes a question and returns a Markdown summary with numbered citations.
-- `fetch` takes a public URL. Omit the optional prompt to read the page as Markdown, or supply one for a Markdown answer based on the page.
+- `fetch` takes a public URL and returns the page as Markdown. It does not call Gemini.
+
+Successful results are cached in SQLite and survive restarts: searches for six hours, pages for 30 minutes. Failures are not cached.
 
 ## Run
 
@@ -18,7 +20,7 @@ The dashboard follows your device’s light or dark appearance.
 3. Set `GEMINI_API_KEY`, `GOOGLE_PROJECT_ID`, and a random `MCP_AUTH_TOKEN` in `.env`.
 4. Run `docker compose pull && docker compose up -d --no-build`, then point your reverse proxy to port 3000.
 
-The dashboard is at `/`; connect an MCP client to `/mcp` with the bearer token. Search and prompted fetch stop when Google reports that the project’s monthly free grounding allowance is used.
+The dashboard is at `/`; connect an MCP client to `/mcp` with the bearer token. Search stops when Google reports that the project’s monthly free grounding allowance is used.
 
 To show spending, enable standard Cloud Billing export and set `GOOGLE_BILLING_TABLE` to its `project.dataset.table` name. The image supports Linux amd64 and arm64: `ghcr.io/bgwastu/mcp-web:latest`.
 

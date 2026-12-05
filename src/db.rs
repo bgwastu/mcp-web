@@ -23,8 +23,8 @@ pub async fn open(dir: &Path) -> Result<SqlitePool> {
     sqlx::raw_sql("CREATE TABLE IF NOT EXISTS request_history(id INTEGER PRIMARY KEY AUTOINCREMENT,time INTEGER NOT NULL,tool TEXT NOT NULL,ms INTEGER NOT NULL,failed INTEGER NOT NULL,parameters TEXT NOT NULL,response TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS monthly_grounding(month TEXT NOT NULL, project TEXT NOT NULL, reported INTEGER NOT NULL, counted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(month,project));
     CREATE TABLE IF NOT EXISTS key_projects(key_id TEXT PRIMARY KEY,project TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS generation_cost(day TEXT NOT NULL,key_id TEXT NOT NULL,tool TEXT NOT NULL,calls INTEGER NOT NULL,priced INTEGER NOT NULL,token_nanos INTEGER NOT NULL,PRIMARY KEY(day,key_id,tool));
     CREATE INDEX IF NOT EXISTS request_history_time ON request_history(time);
+    CREATE TABLE IF NOT EXISTS result_cache(key TEXT PRIMARY KEY,value TEXT NOT NULL,expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS grounding_usage(day TEXT NOT NULL,key_id TEXT NOT NULL,model TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,responses INTEGER NOT NULL DEFAULT 0,grounded INTEGER NOT NULL DEFAULT 0,visible_queries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day,key_id,model));").execute(&db).await?;
     let pool = db.clone();
     tokio::spawn(async move {
@@ -37,6 +37,13 @@ pub async fn open(dir: &Path) -> Result<SqlitePool> {
                 .await
             {
                 eprintln!("history expiry: {e}");
+            }
+            if let Err(e) = sqlx::query("DELETE FROM result_cache WHERE expires <= ?")
+                .bind(Utc::now().timestamp_millis())
+                .execute(&pool)
+                .await
+            {
+                eprintln!("cache expiry: {e}");
             }
         }
     });
@@ -112,7 +119,7 @@ pub async fn reserve_search(db: &SqlitePool, month: &str, project: &str) -> Resu
     .await?;
     anyhow::ensure!(
         result.rows_affected() == 1,
-        "Search and fetch paused until the monthly grounding allowance resets"
+        "Search paused until the monthly grounding allowance resets"
     );
     Ok(())
 }
@@ -145,43 +152,28 @@ pub async fn generation(
     day: &str,
     key: &Key,
     model: &str,
-    tool: &str,
     v: &Value,
     reserved_month: Option<&str>,
 ) -> Result<()> {
     let mut tx = db.begin().await?;
-    if tool == "search" {
-        let grounding = &v["candidates"][0]["groundingMetadata"];
-        let queries: std::collections::HashSet<_> = list(&grounding["webSearchQueries"])
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if let Some(month) = reserved_month {
-            sqlx::query(
-                "UPDATE monthly_grounding SET counted=counted+? WHERE month=? AND project=?",
-            )
+    let grounding = &v["candidates"][0]["groundingMetadata"];
+    let queries: std::collections::HashSet<_> = list(&grounding["webSearchQueries"])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(month) = reserved_month {
+        sqlx::query("UPDATE monthly_grounding SET counted=counted+? WHERE month=? AND project=?")
             .bind(queries.len().saturating_sub(1) as i64)
             .bind(month)
             .bind(&key.project)
             .execute(&mut *tx)
             .await?;
-        }
-        let grounded = !list(&grounding["groundingChunks"]).is_empty();
-        sqlx::query("UPDATE grounding_usage SET responses=responses+1, grounded=grounded+?,visible_queries=visible_queries+? WHERE day=? AND key_id=? AND model=?")
-            .bind(grounded).bind(queries.len() as i64).bind(day).bind(&key.id).bind(model).execute(&mut *tx).await?;
     }
-    // Older databases also have price columns. Only the observed call count is used.
-    sqlx::query(
-        "INSERT INTO generation_cost VALUES(?,?,?,1,0,0)
-        ON CONFLICT(day,key_id,tool) DO UPDATE SET calls=calls+1",
-    )
-    .bind(day)
-    .bind(&key.id)
-    .bind(tool)
-    .execute(&mut *tx)
-    .await?;
+    let grounded = !list(&grounding["groundingChunks"]).is_empty();
+    sqlx::query("UPDATE grounding_usage SET responses=responses+1, grounded=grounded+?,visible_queries=visible_queries+? WHERE day=? AND key_id=? AND model=?")
+        .bind(grounded).bind(queries.len() as i64).bind(day).bind(&key.id).bind(model).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -202,17 +194,16 @@ pub async fn usage(db: &SqlitePool, key: &Key, all_time: bool) -> Result<Value> 
         format!("{}-01", &today[..7])
     };
     let summaries = sqlx::query("SELECT k.key_id, k.project,
-        (SELECT coalesce(sum(attempts),0) FROM grounding_usage WHERE key_id=k.key_id AND day>=?) AS searches,
-        (SELECT coalesce(sum(calls),0) FROM generation_cost WHERE key_id=k.key_id AND day>=? AND tool='fetch') AS extractions
+        (SELECT coalesce(sum(attempts),0) FROM grounding_usage WHERE key_id=k.key_id AND day>=?) AS searches
         FROM key_projects k WHERE k.key_id=?")
-        .bind(&since).bind(&since).bind(&key.id).fetch_all(db).await?;
+        .bind(&since).bind(&key.id).fetch_all(db).await?;
     let reports = summaries
         .iter()
         .map(|row| {
             let id: String = row.get("key_id");
             json!({"key_id":id,"project":row.get::<String,_>("project"),
             "active": id == key.id,
-            "searches":row.get::<i64,_>("searches"),"extractions":row.get::<i64,_>("extractions")})
+            "searches":row.get::<i64,_>("searches")})
         })
         .collect::<Vec<_>>();
     Ok(

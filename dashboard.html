@@ -67,7 +67,7 @@
   dt { color: var(--muted); } dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   .seg { display: inline-flex; gap: 4px; }
   #runner { margin: 12px 0; display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px; }
-  #runner .seg, #prompt { grid-column: 1 / -1; }
+  #runner .seg { grid-column: 1 / -1; }
   #status { display: block; }
   @media (max-width: 580px) {
     main { padding-top: 16px; } nav { justify-content: space-between; gap: 8px; }
@@ -100,7 +100,6 @@
         <div class="metric"><span>Grounded requests today</span><strong id="grounded-today">—</strong></div>
         <div class="metric" id="spending-metric"><span>Project spending</span><strong id="project-spend">—</strong></div>
         <div class="metric"><span>Searches</span><strong id="search-count">—</strong></div>
-        <div class="metric"><span>Prompted fetches</span><strong id="fetch-count">—</strong></div>
       </div>
       <p class="note" id="usage-note" role="status"></p>
     </div>
@@ -120,7 +119,6 @@
     <form id="runner">
       <div class="seg" role="group" aria-label="Tool"><button type="button" data-tool="fetch" aria-pressed="true">Fetch</button><button type="button" data-tool="search" aria-pressed="false">Search</button></div>
       <input id="input" aria-label="Public URL" placeholder="https://example.com" required spellcheck="false" autocomplete="off"><button id="run" class="primary">Run</button>
-      <input id="prompt" aria-label="Fetch prompt" placeholder="Prompt (optional)" maxlength="2000">
     </form>
     <output id="status" class="note" role="status"></output><pre id="result" hidden></pre>
   </section>
@@ -203,7 +201,7 @@
     $("auth").hidden = false;
     $("auth-status").textContent = message;
     $("quota-left").textContent = $("quota-used").textContent = $("grounded-today").textContent = $("project-spend").textContent = "—";
-    $("search-count").textContent = $("fetch-count").textContent = "—";
+    $("search-count").textContent = "—";
     $("key-status").textContent = "Checking";
     $("usage-note").textContent = "";
     $("forget").hidden = $("result").hidden = true;
@@ -369,7 +367,6 @@
     status.textContent = key?.status || "Unavailable";
     status.classList.toggle("fail", !key || ["Invalid or revoked", "Access denied", "Rate limited", "Unreachable"].includes(key.status));
     $("search-count").textContent = quantity(key?.searches);
-    $("fetch-count").textContent = quantity(key?.extractions);
     $("usage-note").textContent = [...notes].join(" ");
   }
 
@@ -412,7 +409,6 @@
   for (const button of document.querySelectorAll("[data-tool]")) {
     button.onclick = () => {
       tool = button.dataset.tool;
-      $("prompt").hidden = tool !== "fetch";
       for (const option of document.querySelectorAll("[data-tool]"))
         option.setAttribute("aria-pressed", String(option === button));
       $("input").setAttribute("aria-label", { fetch: "Public URL", search: "Search query" }[tool]);
@@ -457,7 +453,6 @@
       const input = $("input").value.trim();
       const field = { fetch: "url", search: "query" }[tool];
       const args = { [field]: input };
-      if (tool === "fetch" && $("prompt").value.trim()) args.prompt = $("prompt").value.trim();
       const result = await runTool(tool, args, token, signal);
       if (signal.aborted) return;
       $("result").textContent = responseText(result);

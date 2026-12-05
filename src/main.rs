@@ -1,10 +1,11 @@
+mod cache;
 mod db;
 mod gemini;
 mod monitor;
 mod reader;
 mod sources;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
     Json, Router,
     extract::{Query, Request, State},
@@ -13,6 +14,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
+use cache::Results;
 use gemini::{Answer, Gemini};
 use moka::future::Cache;
 use monitor::Monitor;
@@ -39,14 +41,18 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+const SEARCH_TTL: Duration = Duration::from_secs(6 * 3600);
+const PAGE_TTL: Duration = Duration::from_secs(30 * 60);
+// Most MCP clients abandon a call after 60 seconds.
+const FETCH_DEADLINE: Duration = Duration::from_secs(55);
+
 struct App {
     http: reqwest::Client,
     db: SqlitePool,
     gemini: Gemini,
     reader: Reader,
     monitor: Option<Monitor>,
-    searches: Cache<String, Arc<Answer>>,
-    pages: Cache<String, Arc<String>>,
+    results: Results,
     quota_sync: Cache<String, ()>,
     reports: Cache<(String, bool), Value>,
     key_checks: Cache<String, &'static str>,
@@ -61,7 +67,7 @@ impl App {
         let monitor = self
             .monitor
             .as_ref()
-            .context("Search and fetch paused until Cloud Monitoring is connected")?;
+            .context("Search paused until Cloud Monitoring is connected")?;
         let (_, month, end) = Monitor::window();
         self.quota_sync
             .try_get_with(month.clone(), async {
@@ -81,9 +87,7 @@ impl App {
             })
             .await
             .map_err(|e| {
-                anyhow::anyhow!(
-                    "Search and fetch paused: cannot verify monthly grounding usage ({e})"
-                )
+                anyhow::anyhow!("Search paused: cannot verify monthly grounding usage ({e})")
             })?;
         Ok(Some(
             db::grounding_remaining(&self.db, &month, project).await?,
@@ -93,7 +97,7 @@ impl App {
     async fn check_grounding(&self) -> Result<()> {
         ensure!(
             self.grounding_remaining().await? != Some(0),
-            "Search and fetch paused until the monthly grounding allowance resets"
+            "Search paused until the monthly grounding allowance resets"
         );
         Ok(())
     }
@@ -112,8 +116,6 @@ struct Search {
 struct Fetch {
     /// Public page to read.
     url: String,
-    /// Optional question or instruction (up to 2,000 characters). Omit it to read the page as Markdown.
-    prompt: Option<String>,
 }
 #[tool_router]
 impl Mcp {
@@ -130,18 +132,18 @@ impl Mcp {
                 "Use a query of 1–2000 characters"
             );
             self.0.check_grounding().await?;
-            let a = self
+            let a: Answer = self
                 .0
-                .searches
-                .try_get_with(q.to_owned(), async {
+                .results
+                .get_or_load(
+                    "search",
+                    &[q],
+                    SEARCH_TTL,
                     self.0
                         .gemini
-                        .search(&self.0.http, &self.0.reader.http, &self.0.db, q)
-                        .await
-                        .map(Arc::new)
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        .search(&self.0.http, &self.0.reader.http, &self.0.db, q),
+                )
+                .await?;
             let mut result = CallToolResult::success(vec![ContentBlock::text(&a.text)]);
             if let Some(html) = &a.suggestions {
                 let mut meta = MetaObject::new();
@@ -154,7 +156,7 @@ impl Mcp {
         self.finish("search", json!(args), start, response).await
     }
     #[tool(
-        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Omit the optional prompt to read the page as Markdown, or supply one for a Markdown answer based on the page.",
+        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn fetch(&self, Parameters(args): Parameters<Fetch>) -> CallToolResult {
@@ -162,33 +164,22 @@ impl Mcp {
         let response = async {
             ensure!(args.url.len() <= 8192, "URL is too long");
             let url = Reader::url(args.url.trim())?;
-            let prompt = args.prompt.as_deref().map(str::trim);
-            ensure!(
-                prompt.is_none_or(|p| !p.is_empty() && p.chars().count() <= 2000),
-                "Use a prompt of 1–2000 characters"
-            );
-            self.0.check_grounding().await?;
             let url = reader::source_url(&self.0.reader.http, url.as_str()).await?;
-            let page = self
+            let page: String = self
                 .0
-                .pages
-                .try_get_with(url.to_string(), async {
-                    self.0.reader.read(url).await.map(Arc::new)
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let content = match prompt {
-                Some(instruction) => ContentBlock::text(
-                    self.0
-                        .gemini
-                        .extract(&self.0.http, &self.0.db, &page, instruction)
-                        .await?,
-                ),
-                None => ContentBlock::text(page.as_str()),
-            };
-            Ok(CallToolResult::success(vec![content]))
-        }
-        .await;
+                .results
+                .get_or_load(
+                    "page",
+                    &[url.as_str()],
+                    PAGE_TTL,
+                    self.0.reader.read(url.clone()),
+                )
+                .await?;
+            Ok(CallToolResult::success(vec![ContentBlock::text(page)]))
+        };
+        let response = tokio::time::timeout(FETCH_DEADLINE, response)
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("Fetch took longer than 55 seconds. Retry shortly.")));
         self.finish("fetch", json!(args), start, response).await
     }
     async fn finish(
@@ -387,6 +378,7 @@ async fn main() -> Result<()> {
     .await?;
     db::register(&db, &gemini.key).await?;
     let app = Arc::new(App {
+        results: Results::new(db.clone()),
         db,
         gemini,
         monitor,
@@ -394,10 +386,6 @@ async fn main() -> Result<()> {
             .timeout(Duration::from_secs(60))
             .build()?,
         reader: Reader::new()?,
-        searches: Cache::builder()
-            .max_capacity(1024)
-            .time_to_live(Duration::from_secs(6 * 3600))
-            .build(),
         quota_sync: Cache::builder()
             .max_capacity(2)
             .time_to_live(Duration::from_secs(30))
@@ -409,11 +397,6 @@ async fn main() -> Result<()> {
         key_checks: Cache::builder()
             .max_capacity(1024)
             .time_to_live(Duration::from_secs(60))
-            .build(),
-        pages: Cache::builder()
-            .max_capacity(32_000_000)
-            .weigher(|_, v: &Arc<String>| v.len().max(1) as u32)
-            .time_to_live(Duration::from_secs(1800))
             .build(),
         token: token.into_bytes(),
     });
