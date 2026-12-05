@@ -1,5 +1,5 @@
 use crate::sources;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{Client, Response, Url};
 use serde_json::{Value, json};
 use std::{
@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 const RENDERED_HTML: &str = r#"(async () => {
     const status = performance.getEntriesByType('navigation')[0]?.responseStatus || 0;
-    if (status >= 400 || !document.body) return null;
+    if (status >= 400) return { status };
+    if (!document.body) return null;
 
     let root = document.documentElement;
     if (document.body.classList.contains('notion-body')) {
@@ -307,17 +308,22 @@ impl Reader {
             .is_ok_and(|r| r.status().is_success())
     }
     async fn rendered(&self, u: &Url) -> Result<String> {
+        // A render can hold a tab for about 20 seconds, so parallel fetches have to queue.
         let permit =
-            tokio::time::timeout(Duration::from_secs(4), self.tabs.clone().acquire_owned())
+            tokio::time::timeout(Duration::from_secs(25), self.tabs.clone().acquire_owned())
                 .await
-                .context("Browser is busy")??;
+                .context("Browser is busy. Retry shortly.")??;
         let api = self.browser.clone();
         let base = self.base.clone();
         let url = u.clone();
         // The task owns the tab until deletion even if its caller disconnects.
         tokio::spawn(async move{
             let _permit=permit;
-            let tab=json_body(api.post(base.join("tabs")?).json(&json!({"userId":"mcp-web","sessionKey":Uuid::new_v4().to_string(),"url":url.as_str()})).send().await?).await?;
+            let created=api.post(base.join("tabs")?).json(&json!({"userId":"mcp-web","sessionKey":Uuid::new_v4().to_string(),"url":url.as_str()})).send().await?;
+            if !created.status().is_success() {
+                return Err(open_failure(created).await);
+            }
+            let tab=json_body(created).await?;
             let id=tab["tabId"].as_str().context("Browser returned no tab")?;
             ensure!(id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)),"Invalid browser tab");
             let tab=base.join(&format!("tabs/{id}"))?;
@@ -325,6 +331,7 @@ impl Reader {
             let result=async{
                 let eval=base.join(&format!("tabs/{id}/evaluate"))?;
                 let mut followed_published_link = false;
+                let mut error_status = None;
                 while Instant::now()<until{
                     let r = api.post(eval.clone())
                         .timeout(Duration::from_secs(5))
@@ -332,6 +339,11 @@ impl Reader {
                         .send().await?;
                     if let Ok(v) = json_body(r).await {
                         let snapshot = &v["result"];
+                        error_status = snapshot["status"].as_u64();
+                        // Bot checks answer 403, 429 or 503 and may clear, so only a missing page ends early.
+                        if let Some(status @ (404 | 410)) = error_status {
+                            bail!("Page returned HTTP {status}. It does not exist or was removed.");
+                        }
                         if let Some(html) = snapshot["html"].as_str() {
                             if let Some(loc) = snapshot["url"].as_str() {
                                 Self::validate(&Url::parse(loc)?).await?;
@@ -358,7 +370,12 @@ impl Reader {
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(450)).await;
-                }bail!("Browser could not read this page")
+                }
+                match error_status {
+                    Some(status @ (401 | 403 | 429)) => bail!("The site blocked automated access (HTTP {status}). Retrying is unlikely to help; use another source."),
+                    Some(status) => bail!("Page returned HTTP {status}"),
+                    None => bail!("Browser could not read this page: no readable content appeared"),
+                }
             }.await;
             let _=api.delete(tab).query(&[("userId","mcp-web")]).timeout(Duration::from_secs(4)).send().await;
             result
@@ -384,6 +401,20 @@ impl Reader {
         self.rendered(&u).await
     }
 }
+/// The browser service answers with its own HTTP error when a site cannot be opened.
+async fn open_failure(response: Response) -> anyhow::Error {
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.unwrap_or_default();
+    match body["error"].as_str() {
+        Some(reason) if reason != "Internal server error" => {
+            anyhow!("Browser could not open this page: {reason}")
+        }
+        _ if status == 500 => anyhow!(
+            "Browser could not open this page. The site refused the connection or is unreachable from this server."
+        ),
+        _ => anyhow!("Browser service is unavailable (HTTP {status})"),
+    }
+}
 async fn markdown(html: String) -> Result<String> {
     // Notion's initial HTML can convert to a nonempty title before any page blocks are present.
     ensure!(
@@ -403,7 +434,95 @@ async fn markdown(html: String) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::markdown;
+    use super::{Reader, markdown};
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{delete, post},
+    };
+    use reqwest::Url;
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    /// A stand-in browser service that returns each snapshot in turn, then repeats the last.
+    async fn render(create: (StatusCode, Value), snapshots: Vec<Value>) -> (String, usize) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = polls.clone();
+        let app = Router::new()
+            .route(
+                "/tabs",
+                post(move || {
+                    let create = create.clone();
+                    async move { (create.0, Json(create.1)) }
+                }),
+            )
+            .route(
+                "/tabs/{id}/evaluate",
+                post(move || {
+                    let n = count.fetch_add(1, Ordering::SeqCst);
+                    let result = snapshots[n.min(snapshots.len() - 1)].clone();
+                    async move { Json(json!({"result": result})) }
+                }),
+            )
+            .route("/tabs/{id}", delete(|| async {}));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut reader = Reader::new().unwrap();
+        reader.base = Url::parse(&format!("http://{address}")).unwrap();
+        let page = Url::parse("https://example.com/").unwrap();
+        let text = reader
+            .rendered(&page)
+            .await
+            .unwrap_or_else(|e| e.to_string());
+        (text, polls.load(Ordering::SeqCst))
+    }
+    fn tab() -> (StatusCode, Value) {
+        (StatusCode::OK, json!({"tabId": "t1"}))
+    }
+
+    #[tokio::test]
+    async fn missing_page_fails_on_first_look() {
+        let (text, polls) = render(tab(), vec![json!({"status": 404})]).await;
+        assert!(text.starts_with("Page returned HTTP 404"), "{text}");
+        assert_eq!(polls, 1);
+    }
+
+    #[tokio::test]
+    async fn bot_check_may_clear() {
+        let page = json!({"html": "<h1>Open role</h1>"});
+        let (text, polls) = render(tab(), vec![json!({"status": 403}), page]).await;
+        assert!(text.contains("# Open role"), "{text}");
+        assert_eq!(polls, 2);
+    }
+
+    #[tokio::test]
+    async fn lasting_block_is_reported() {
+        let (text, polls) = render(tab(), vec![json!({"status": 403})]).await;
+        assert!(
+            text.starts_with("The site blocked automated access (HTTP 403)"),
+            "{text}"
+        );
+        assert!(polls > 1);
+    }
+
+    #[tokio::test]
+    async fn open_failure_names_the_cause() {
+        let certificate = json!({"error": "SSL certificate error: SSL_ERROR_BAD_CERT_DOMAIN"});
+        let (text, _) = render((StatusCode::BAD_GATEWAY, certificate), vec![Value::Null]).await;
+        assert!(text.ends_with("SSL_ERROR_BAD_CERT_DOMAIN"), "{text}");
+
+        let hidden = json!({"error": "Internal server error"});
+        let (text, _) = render(
+            (StatusCode::INTERNAL_SERVER_ERROR, hidden),
+            vec![Value::Null],
+        )
+        .await;
+        assert!(text.contains("unreachable from this server"), "{text}");
+    }
 
     #[tokio::test]
     async fn notion_shell_requires_rendering() {
