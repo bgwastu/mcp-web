@@ -47,6 +47,8 @@ const PAGE_TTL: Duration = Duration::from_secs(30 * 60);
 const FETCH_DEADLINE: Duration = Duration::from_secs(55);
 // Reading stops a little earlier so its own error is reported instead of the generic timeout.
 const FETCH_WORK: Duration = Duration::from_secs(52);
+// A search that hangs would otherwise be abandoned by the client with no reason recorded.
+const SEARCH_DEADLINE: Duration = Duration::from_secs(55);
 
 struct App {
     http: reqwest::Client,
@@ -153,8 +155,14 @@ impl Mcp {
                 result.meta = Some(meta);
             }
             Ok(result)
-        }
-        .await;
+        };
+        let response = tokio::time::timeout(SEARCH_DEADLINE, response)
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow!(
+                    "Search took longer than 55 seconds. Retry shortly."
+                ))
+            });
         self.finish("search", json!(args), start, response).await
     }
     #[tool(
