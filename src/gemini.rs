@@ -231,7 +231,11 @@ helps the reader. Honor an explicitly requested format. The server adds citation
         let direct: HashMap<_, _> =
             stream::iter(originals.into_iter().map(str::to_owned).collect::<Vec<_>>())
                 .map(|raw: String| async move {
-                    let url = source_url(redirect_http, &raw).await.ok();
+                    // One slow redirect should not cost the whole answer, so look again before giving up.
+                    let url = match source_url(redirect_http, &raw).await {
+                        Ok(url) => Some(url),
+                        Err(_) => source_url(redirect_http, &raw).await.ok(),
+                    };
                     (raw, url)
                 })
                 .buffer_unordered(8)
@@ -249,9 +253,7 @@ helps the reader. Honor an explicitly requested format. The server adds citation
                 .as_str()
                 .and_then(|raw| direct.get(raw)?.as_ref())
                 .map(Url::as_str);
-            if uri.is_none() && cited.contains(&i) {
-                bail!("A cited source could not be resolved");
-            }
+            // A source that cannot be resolved loses its citation. The answer is already paid for.
             ids.push(uri.map(|u| {
                 let title = web["title"]
                     .as_str()
@@ -345,4 +347,51 @@ fn invalid_key(status: reqwest::StatusCode, body: &Value) -> bool {
 
 pub fn list(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gemini;
+    use reqwest::Client;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn unresolvable_citation_is_dropped_not_fatal() {
+        let response = json!({"candidates":[{
+            "content":{"parts":[{"text":"First claim. Second claim."}]},
+            "groundingMetadata":{
+                "groundingChunks":[
+                    {"web":{"uri":"https://example.com/a","title":"Example"}},
+                    {"web":{"uri":"https://localhost/b","title":"Broken"}}
+                ],
+                "groundingSupports":[
+                    {"segment":{"partIndex":0,"endIndex":12},"groundingChunkIndices":[0]},
+                    {"segment":{"partIndex":0,"endIndex":26},"groundingChunkIndices":[1]}
+                ]
+            }
+        }]});
+        let answer = Gemini::grounded_answer(&Client::new(), &response)
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.text,
+            "First claim. [1] Second claim.\n\nSources\n[1] Example\n    https://example.com/a\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_needs_at_least_one_source() {
+        let response = json!({"candidates":[{
+            "content":{"parts":[{"text":"Claim."}]},
+            "groundingMetadata":{
+                "groundingChunks":[{"web":{"uri":"https://localhost/b","title":"Broken"}}],
+                "groundingSupports":[{"segment":{"partIndex":0,"endIndex":6},"groundingChunkIndices":[0]}]
+            }
+        }]});
+        let error = Gemini::grounded_answer(&Client::new(), &response)
+            .await
+            .err()
+            .expect("an answer without sources fails");
+        assert_eq!(error.to_string(), "No grounded sources were available");
+    }
 }
