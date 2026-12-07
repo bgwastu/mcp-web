@@ -247,7 +247,9 @@ impl Reader {
                 Duration::from_secs(4),
                 tokio::net::lookup_host((h, u.port_or_known_default().unwrap_or(443))),
             )
-            .await??
+            .await
+            .with_context(|| format!("Looking up {h} timed out"))?
+            .with_context(|| format!("This server could not resolve {h}"))?
             .collect();
             ensure!(
                 !ips.is_empty() && ips.iter().all(|a| public_ip(a.ip())),
@@ -385,12 +387,14 @@ impl Reader {
         let _slot = tokio::time::timeout(Duration::from_secs(4), self.slots.acquire())
             .await
             .context("Page reader is busy")??;
-        Self::validate(&u).await?;
+        ensure!(public_url(&u), "A public HTTP or HTTPS URL is required");
+        // Source readers only call fixed API hosts, so they must not depend on resolving the page's own host.
         if let Ok(Some(s)) = sources::read(self, &u).await
             && !s.trim().is_empty()
         {
             return Ok(s);
         }
+        Self::validate(&u).await?;
         let plain = self.plain(u.clone()).await;
         if let Ok(text) = &plain
             && !text.trim().is_empty()
@@ -522,6 +526,15 @@ mod tests {
         )
         .await;
         assert!(text.contains("unreachable from this server"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn unresolvable_host_is_named() {
+        let reader = Reader::new().unwrap();
+        let page = Url::parse("https://no-such-host.invalid/").unwrap();
+        let error = reader.read(page).await.unwrap_err().to_string();
+        assert!(error.contains("no-such-host.invalid"), "{error}");
+        assert!(!error.contains("name resolution"), "{error}");
     }
 
     #[tokio::test]
