@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use regex::Regex;
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,6 +16,10 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+const API: &str = "https://generativelanguage.googleapis.com/v1beta";
+// A brief overload usually clears within a second, which beats a 30 second cooldown.
+const RETRY_PAUSE: Duration = Duration::from_millis(750);
+
 pub struct Key {
     pub id: String,
     pub project: String,
@@ -25,6 +29,7 @@ pub struct Key {
 pub struct Gemini {
     pub key: Key,
     slots: Semaphore,
+    api: String,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Answer {
@@ -53,7 +58,54 @@ impl Gemini {
                 cooldown: Mutex::default(),
             },
             slots: Semaphore::new(16),
+            api: API.to_owned(),
         })
+    }
+
+    /// Sends the request once more when Google is briefly overloaded or unreachable.
+    async fn post(
+        &self,
+        http: &Client,
+        model: &str,
+        body: &Value,
+    ) -> Result<(StatusCode, Option<u64>, Value)> {
+        let mut retried = false;
+        loop {
+            let sent = http
+                .post(format!("{}/models/{model}:generateContent", self.api))
+                .header("x-goog-api-key", &self.key.secret)
+                .json(body)
+                .send()
+                .await;
+            let res = match sent {
+                Ok(res) => res,
+                Err(e) if !retried && e.is_connect() => {
+                    retried = true;
+                    tokio::time::sleep(RETRY_PAUSE).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let status = res.status();
+            if !retried && matches!(status.as_u16(), 500 | 502 | 503 | 504) {
+                retried = true;
+                tokio::time::sleep(RETRY_PAUSE).await;
+                continue;
+            }
+            let delay = res
+                .headers()
+                .get("retry-after")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let parsed = res.json::<Value>().await;
+            // An error page that is not JSON must not hide the status.
+            let v = if status.is_success() {
+                parsed?
+            } else {
+                parsed.unwrap_or_default()
+            };
+            return Ok((status, delay, v));
+        }
     }
 
     async fn generate(
@@ -82,31 +134,21 @@ impl Gemini {
             .to_string();
         db::attempt(db, &day, &key.id, model).await?;
         let month = crate::monitor::Monitor::window().1;
-        let guarded = !key.project.is_empty();
-        if guarded {
-            db::reserve_search(db, &month, &key.project).await?;
-        }
-        let res = http
-            .post(format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            ))
-            .header("x-goog-api-key", &key.secret)
-            .json(body)
-            .send()
-            .await?;
-        let status = res.status();
-        let delay = res
-            .headers()
-            .get("retry-after")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
-        let v: Value = res.json().await?;
+        // Any failure or cancellation before success gives the reservation back.
+        let reservation = if key.project.is_empty() {
+            None
+        } else {
+            Some(db::reserve(db, &month, &key.project).await?)
+        };
+        let (status, delay, v) = self.post(http, model, body).await?;
         if status.is_success() {
+            // Google counted this search, so it stays reserved until Cloud Monitoring reports it.
+            let guarded = reservation.is_some();
+            if let Some(reservation) = reservation {
+                reservation.keep();
+            }
             db::generation(db, &day, key, model, &v, guarded.then_some(month.as_str())).await?;
             return Ok(v);
-        }
-        if guarded && status.is_client_error() {
-            db::release_search(db, &month, &key.project).await?;
         }
         let failure = format!("{model} returned HTTP {}", status.as_u16());
         let invalid = invalid_key(status, &v);
@@ -393,5 +435,141 @@ mod tests {
             .err()
             .expect("an answer without sources fails");
         assert_eq!(error.to_string(), "No grounded sources were available");
+    }
+}
+
+#[cfg(test)]
+mod generate_tests {
+    use super::{Gemini, Key};
+    use crate::{db, monitor::Monitor};
+    use axum::{Router, http::StatusCode, routing::post};
+    use reqwest::Client;
+    use serde_json::json;
+    use sqlx::SqlitePool;
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::sync::Semaphore;
+    use uuid::Uuid;
+
+    const MODEL: &str = "gemini-3.8-flash";
+    const OK: (u16, &str) = (
+        200,
+        r#"{"candidates":[{"groundingMetadata":{"webSearchQueries":["q"]}}]}"#,
+    );
+
+    /// A stand-in Gemini that answers each request with the next reply, then repeats the last.
+    async fn serve(replies: Vec<(u16, &'static str)>) -> (Gemini, Arc<AtomicUsize>) {
+        serve_after(Duration::ZERO, replies).await
+    }
+    async fn serve_after(
+        lag: Duration,
+        replies: Vec<(u16, &'static str)>,
+    ) -> (Gemini, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = Router::new().fallback(post(move || {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = replies[n.min(replies.len() - 1)];
+            async move {
+                tokio::time::sleep(lag).await;
+                (StatusCode::from_u16(status).unwrap(), body)
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gemini = Gemini {
+            key: Key {
+                id: "key".into(),
+                project: "project".into(),
+                secret: "secret".into(),
+                cooldown: Mutex::default(),
+            },
+            slots: Semaphore::new(4),
+            api,
+        };
+        (gemini, hits)
+    }
+    async fn database() -> SqlitePool {
+        let dir = std::env::temp_dir().join(format!("mcp-web-test-{}", Uuid::new_v4()));
+        let db = db::open(&dir).await.unwrap();
+        sqlx::query("INSERT INTO monthly_grounding(month,project,reported) VALUES(?,?,0)")
+            .bind(Monitor::window().1)
+            .bind("project")
+            .execute(&db)
+            .await
+            .unwrap();
+        db
+    }
+    async fn counted(db: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT counted FROM monthly_grounding")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+    /// A reservation is given back in the background, so wait for it to land.
+    async fn settles_at(db: &SqlitePool, expected: i64) {
+        for _ in 0..100 {
+            if counted(db).await == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("expected {expected} counted, found {}", counted(db).await);
+    }
+    async fn generate(gemini: &Gemini, db: &SqlitePool) -> anyhow::Result<serde_json::Value> {
+        gemini.generate(&Client::new(), db, &json!({}), MODEL).await
+    }
+
+    #[tokio::test]
+    async fn brief_overload_is_retried() {
+        let (gemini, hits) = serve(vec![(503, ""), OK]).await;
+        let db = database().await;
+        generate(&gemini, &db).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(counted(&db).await, 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_search_gives_its_reservation_back() {
+        // The body is not JSON, which must not hide the status.
+        let (gemini, _) = serve(vec![(400, "<html>Bad request</html>")]).await;
+        let db = database().await;
+        let error = generate(&gemini, &db).await.unwrap_err();
+        assert_eq!(error.to_string(), "gemini-3.8-flash returned HTTP 400");
+        settles_at(&db, 0).await;
+    }
+
+    #[tokio::test]
+    async fn lasting_overload_pauses_the_model_and_gives_back() {
+        let (gemini, hits) = serve(vec![(503, "")]).await;
+        let db = database().await;
+        let error = generate(&gemini, &db).await.unwrap_err();
+        assert_eq!(error.to_string(), "gemini-3.8-flash returned HTTP 503");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        settles_at(&db, 0).await;
+
+        let error = generate(&gemini, &db).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "gemini-3.8-flash is temporarily unavailable"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_search_gives_its_reservation_back() {
+        let (gemini, hits) = serve_after(Duration::from_secs(30), vec![OK]).await;
+        let db = database().await;
+        // Drop the call once Google has the request but has not answered.
+        let waited = tokio::time::timeout(Duration::from_millis(300), generate(&gemini, &db)).await;
+        assert!(waited.is_err(), "the call should still be waiting");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        settles_at(&db, 0).await;
     }
 }

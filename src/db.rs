@@ -107,7 +107,45 @@ pub async fn grounding_remaining(db: &SqlitePool, month: &str, project: &str) ->
     Ok((crate::monitor::FREE_SEARCH_QUERIES_PER_MONTH - used).max(0))
 }
 
-pub async fn reserve_search(db: &SqlitePool, month: &str, project: &str) -> Result<()> {
+/// A claimed search. It is given back when dropped unless `keep` was called, so a failed or
+/// cancelled request cannot leave the monthly allowance counted as used.
+pub struct Reservation {
+    db: SqlitePool,
+    month: String,
+    project: String,
+    release: bool,
+}
+impl Reservation {
+    pub fn keep(mut self) {
+        self.release = false;
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.release {
+            return;
+        }
+        let (db, month, project) = (self.db.clone(), self.month.clone(), self.project.clone());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(e) = release_search(&db, &month, &project).await {
+                    eprintln!("release search: {e}");
+                }
+            });
+        }
+    }
+}
+pub async fn reserve(db: &SqlitePool, month: &str, project: &str) -> Result<Reservation> {
+    reserve_search(db, month, project).await?;
+    Ok(Reservation {
+        db: db.clone(),
+        month: month.to_owned(),
+        project: project.to_owned(),
+        release: true,
+    })
+}
+
+async fn reserve_search(db: &SqlitePool, month: &str, project: &str) -> Result<()> {
     let result = sqlx::query(
         "UPDATE monthly_grounding SET counted=max(reported,counted)+1 WHERE month=? AND project=?
         AND max(reported,counted) < ?",
@@ -124,7 +162,7 @@ pub async fn reserve_search(db: &SqlitePool, month: &str, project: &str) -> Resu
     Ok(())
 }
 
-pub async fn release_search(db: &SqlitePool, month: &str, project: &str) -> Result<()> {
+async fn release_search(db: &SqlitePool, month: &str, project: &str) -> Result<()> {
     sqlx::query(
         "UPDATE monthly_grounding SET counted=max(0,counted-1) WHERE month=? AND project=?",
     )
