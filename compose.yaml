@@ -76,6 +76,22 @@ services:
   # https://github.com/ccbkkb/MicroWARP: a SOCKS5 proxy on port 1080 that exits through Cloudflare WARP.
   warp:
     image: ghcr.io/ccbkkb/microwarp:latest
+    # MicroWARP routes every reply this container sends out through the network gateway. A host
+    # that filters traffic between containers drops replies to the other services in this file,
+    # so the SOCKS handshake never completes. This rule keeps those replies on the network. It is
+    # added once MicroWARP has set up its own rules, so that their order does not change.
+    command:
+      - sh
+      - -ec
+      - |
+        (
+          for _ in $$(seq 120); do
+            ip rule | grep -q 'lookup 128' && break
+            sleep 1
+          done
+          ip rule add to "$$(ip -4 route show dev eth0 scope link | awk '{print $$1; exit}')" lookup main priority 99
+        ) &
+        exec ./entrypoint.sh
     environment:
       # No port is published, so only the services in this file can reach the proxy.
       ALLOW_NO_AUTH: "1"
