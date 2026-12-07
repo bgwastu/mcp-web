@@ -8,7 +8,7 @@ The dashboard follows your device’s light or dark appearance.
 
 ## Tools
 
-- `search` takes a question and returns a Markdown summary with numbered citations.
+- `search` takes a question and returns a Markdown summary with numbered citations when available. Answers without citations are labeled.
 - `fetch` takes a public URL and returns the page as Markdown. PDF, DOCX, XLSX, XLS, PPTX and IPYNB files are converted to Markdown as well, with a note on top to download the file for the full view. It does not call Gemini.
 
 Successful results are cached in SQLite and survive restarts: searches for six hours, pages for 30 minutes. Failures are not cached.

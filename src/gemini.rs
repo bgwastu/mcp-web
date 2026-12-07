@@ -239,10 +239,10 @@ helps the reader. Honor an explicitly requested format. The server adds citation
             "tools":[{"google_search":{}}]
         });
         let response = self.generate(http, db, &body, "gemini-3.8-flash").await?;
-        Self::grounded_answer(redirect_http, &response).await
+        Self::format_answer(redirect_http, &response).await
     }
 
-    async fn grounded_answer(redirect_http: &Client, v: &Value) -> Result<Answer> {
+    async fn format_answer(redirect_http: &Client, v: &Value) -> Result<Answer> {
         let c = &v["candidates"][0];
         let meta = &c["groundingMetadata"];
         let chunks = list(&meta["groundingChunks"]);
@@ -309,7 +309,6 @@ helps the reader. Honor an explicitly requested format. The server adds citation
                 }
             }));
         }
-        ensure!(!sources.is_empty(), "No grounded sources were available");
         let mut paragraphs = Vec::new();
         for (idx, p) in list(&c["content"]["parts"]).iter().enumerate() {
             if p["thought"].as_bool() == Some(true) {
@@ -362,9 +361,16 @@ helps the reader. Honor an explicitly requested format. The server adds citation
         if text.trim().is_empty() {
             bail!("Gemini returned no answer");
         }
-        text.push_str("\n\nSources\n");
-        for (i, (url, title)) in sources.iter().enumerate() {
-            text.push_str(&format!("[{}] {}\n    {}\n", i + 1, title, url));
+        if sources.is_empty() {
+            text.insert_str(
+                0,
+                "*Google Search citations were unavailable for this answer.*\n\n",
+            );
+        } else {
+            text.push_str("\n\nSources\n");
+            for (i, (url, title)) in sources.iter().enumerate() {
+                text.push_str(&format!("[{}] {}\n    {}\n", i + 1, title, url));
+            }
         }
         Ok(Answer {
             text,
@@ -412,7 +418,7 @@ mod tests {
                 ]
             }
         }]});
-        let answer = Gemini::grounded_answer(&Client::new(), &response)
+        let answer = Gemini::format_answer(&Client::new(), &response)
             .await
             .unwrap();
         assert_eq!(
@@ -422,19 +428,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn answer_needs_at_least_one_source() {
-        let response = json!({"candidates":[{
-            "content":{"parts":[{"text":"Claim."}]},
-            "groundingMetadata":{
-                "groundingChunks":[{"web":{"uri":"https://localhost/b","title":"Broken"}}],
-                "groundingSupports":[{"segment":{"partIndex":0,"endIndex":6},"groundingChunkIndices":[0]}]
-            }
-        }]});
-        let error = Gemini::grounded_answer(&Client::new(), &response)
+    async fn answer_without_usable_citations_is_labeled() {
+        for response in [
+            json!({"candidates":[{"content":{"parts":[{"text":"Claim."}]}}]}),
+            json!({"candidates":[{
+                "content":{"parts":[{"text":"Claim."}]},
+                "groundingMetadata":{
+                    "groundingChunks":[{"web":{"uri":"https://localhost/b","title":"Broken"}}],
+                    "groundingSupports":[{"segment":{"partIndex":0,"endIndex":6},"groundingChunkIndices":[0]}]
+                }
+            }]}),
+        ] {
+            let answer = Gemini::format_answer(&Client::new(), &response)
+                .await
+                .unwrap();
+            assert_eq!(
+                answer.text,
+                "*Google Search citations were unavailable for this answer.*\n\nClaim."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_answer_is_still_an_error() {
+        let response = json!({"candidates":[{"content":{"parts":[{"text":" "}]}}]});
+        let error = Gemini::format_answer(&Client::new(), &response)
             .await
             .err()
-            .expect("an answer without sources fails");
-        assert_eq!(error.to_string(), "No grounded sources were available");
+            .expect("an empty answer fails");
+        assert_eq!(error.to_string(), "Gemini returned no answer");
     }
 }
 
