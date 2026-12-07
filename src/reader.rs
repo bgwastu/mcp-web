@@ -13,6 +13,8 @@ use uuid::Uuid;
 const RENDERED_HTML: &str = r#"(async () => {
     const status = performance.getEntriesByType('navigation')[0]?.responseStatus || 0;
     if (status >= 400) return { status };
+    // The browser shows its own PDF viewer, whose toolbar is not the document.
+    if (document.getElementById('viewerContainer')) return { pdf: true };
     if (!document.body) return null;
 
     let root = document.documentElement;
@@ -295,7 +297,12 @@ impl Reader {
                 .and_then(|h| h.to_str().ok())
                 .unwrap_or("")
                 .to_lowercase();
-            if !(mime.starts_with("text/")
+            let pdf = mime.contains("pdf");
+            // Some servers send PDFs as generic binary, so those are read and checked below.
+            let binary = mime.contains("octet-stream");
+            if !(pdf
+                || binary
+                || mime.starts_with("text/")
                 || ["json", "xml", "yaml", "toml", "javascript"]
                     .iter()
                     .any(|v| mime.contains(v)))
@@ -307,7 +314,14 @@ impl Reader {
                 ))
                 .into());
             }
-            let raw = String::from_utf8_lossy(&bytes(res, 5_000_000).await?).into_owned();
+            let body = bytes(res, if pdf || binary { 15_000_000 } else { 5_000_000 }).await?;
+            if pdf || (binary && body.starts_with(b"%PDF-")) {
+                return pdf_text(body).await;
+            }
+            if binary {
+                return Err(Unreadable("Cannot read this content type: binary data".into()).into());
+            }
+            let raw = String::from_utf8_lossy(&body).into_owned();
             if !mime.contains("html") {
                 return Ok(raw);
             }
@@ -357,6 +371,9 @@ impl Reader {
                     if let Ok(v) = json_body(r).await {
                         let snapshot = &v["result"];
                         error_status = snapshot["status"].as_u64();
+                        if snapshot["pdf"] == true {
+                            bail!("The PDF could not be downloaded directly and the browser cannot read it. The site may be blocking automated access.");
+                        }
                         // Bot checks answer 403, 429 or 503 and may clear, so only a missing page ends early.
                         if let Some(status @ (404 | 410)) = error_status {
                             bail!("Page returned HTTP {status}. It does not exist or was removed.");
@@ -438,6 +455,35 @@ async fn open_failure(response: Response) -> anyhow::Error {
         _ => anyhow!("Browser service is unavailable (HTTP {status})"),
     }
 }
+/// The browser would show its PDF viewer instead of the document, so PDFs are read as text here.
+async fn pdf_text(body: Vec<u8>) -> Result<String> {
+    // A hostile file can stall the parser, which cannot be stopped, so only the wait is bounded.
+    let parsed = tokio::time::timeout(
+        Duration::from_secs(25),
+        tokio::task::spawn_blocking(move || pdf_extract::extract_text_from_mem(&body)),
+    )
+    .await
+    .map_err(|_| Unreadable("This PDF took too long to read".into()))?
+    .map_err(|_| Unreadable("This PDF could not be read".into()))?
+    .map_err(|e| Unreadable(format!("This PDF could not be read: {e}")))?;
+    let mut text = String::new();
+    let mut blank = false;
+    for line in parsed.lines().map(str::trim_end) {
+        if blank && line.is_empty() {
+            continue;
+        }
+        blank = line.is_empty();
+        text.push_str(line);
+        text.push('\n');
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(
+            Unreadable("This PDF has no text to read. It may be a scan of images.".into()).into(),
+        );
+    }
+    Ok(text.to_owned())
+}
 async fn markdown(html: String) -> Result<String> {
     // Notion's initial HTML can convert to a nonempty title before any page blocks are present.
     ensure!(
@@ -457,7 +503,7 @@ async fn markdown(html: String) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Reader, markdown};
+    use super::{Reader, Unreadable, markdown, pdf_text};
     use axum::{
         Json, Router,
         http::StatusCode,
@@ -554,6 +600,61 @@ mod tests {
         let error = reader.read(page).await.unwrap_err().to_string();
         assert!(error.contains("no-such-host.invalid"), "{error}");
         assert!(!error.contains("name resolution"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn pdf_viewer_is_not_the_document() {
+        let (text, polls) = render(tab(), vec![json!({"pdf": true})]).await;
+        assert!(
+            text.starts_with("The PDF could not be downloaded"),
+            "{text}"
+        );
+        assert_eq!(polls, 1);
+    }
+
+    /// A one-page PDF with a standard font, built with correct byte offsets.
+    fn pdf(text: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 24 Tf 72 700 Td ({text}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        ];
+        let mut file = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(file.len());
+            file += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+        }
+        let xref = file.len();
+        file += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for offset in offsets {
+            file += &format!("{offset:010} 00000 n \n");
+        }
+        file += &format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        );
+        file.into_bytes()
+    }
+
+    #[tokio::test]
+    async fn pdf_text_is_extracted() {
+        let text = pdf_text(pdf("Quarterly report")).await.unwrap();
+        assert_eq!(text, "Quarterly report");
+    }
+
+    #[tokio::test]
+    async fn unreadable_pdfs_say_why() {
+        let broken = pdf_text(b"%PDF-1.4 not really".to_vec()).await;
+        let broken = broken.unwrap_err();
+        assert!(broken.is::<Unreadable>());
+        assert!(broken.to_string().starts_with("This PDF could not be read"));
+
+        let blank = pdf_text(pdf("")).await.unwrap_err();
+        assert!(blank.to_string().contains("no text"), "{blank}");
     }
 
     #[tokio::test]

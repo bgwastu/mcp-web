@@ -9,7 +9,7 @@ The dashboard follows your device’s light or dark appearance.
 ## Tools
 
 - `search` takes a question and returns a Markdown summary with numbered citations.
-- `fetch` takes a public URL and returns the page as Markdown. It does not call Gemini.
+- `fetch` takes a public URL and returns the page as Markdown, or the text of a PDF. It does not call Gemini.
 
 Successful results are cached in SQLite and survive restarts: searches for six hours, pages for 30 minutes. Failures are not cached.
 
