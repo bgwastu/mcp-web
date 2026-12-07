@@ -1,10 +1,15 @@
 use crate::{
     gemini::list,
-    reader::{Reader, bytes, json_body},
+    reader::{Reader, Unreadable, bytes, json_body},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::Url;
 use serde_json::{Value, json};
+use std::time::Duration;
+
+const ARCHIVE: &str = "https://arctic-shift.photon-reddit.com/api";
+const ARCHIVE_ATTEMPTS: u32 = 3;
+const ARCHIVE_PAUSE: Duration = Duration::from_secs(1);
 
 fn val<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
@@ -21,9 +26,15 @@ pub async fn read(r: &Reader, u: &Url) -> Result<Option<String>> {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
     match host {
-        "reddit.com" | "www.reddit.com" | "old.reddit.com" | "redd.it" => {
-            reddit(r, host, &paths).await
-        }
+        "reddit.com" | "www.reddit.com" | "old.reddit.com" | "new.reddit.com" | "np.reddit.com"
+        | "m.reddit.com" | "redd.it" => reddit(r, host, &paths).await.map_err(|e| {
+            // Reddit blocks direct reads, so scraping cannot recover from an archive failure.
+            if e.is::<Unreadable>() {
+                e
+            } else {
+                Unreadable(format!("Reddit archive: {e:#}")).into()
+            }
+        }),
         "github.com" | "www.github.com" | "gist.github.com" => github(r, host, &paths).await,
         "arxiv.org" | "www.arxiv.org"
             if paths.len() >= 2 && ["abs", "pdf", "html"].contains(&paths[0]) =>
@@ -45,15 +56,50 @@ pub async fn read(r: &Reader, u: &Url) -> Result<Option<String>> {
     }
 }
 async fn archive(r: &Reader, path: &str, params: &[(&str, &str)]) -> Result<Value> {
-    let v = json_body(
-        r.http
-            .get(format!("https://arctic-shift.photon-reddit.com/api/{path}"))
+    archive_from(r, ARCHIVE, ARCHIVE_PAUSE, path, params).await
+}
+/// The archive answers 422 "Timeout" when it is busy, so those and other transient failures are retried.
+async fn archive_from(
+    r: &Reader,
+    base: &str,
+    pause: Duration,
+    path: &str,
+    params: &[(&str, &str)],
+) -> Result<Value> {
+    let mut failure = anyhow!("no answer");
+    for attempt in 0..ARCHIVE_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(pause * attempt).await;
+        }
+        let response = match r
+            .http
+            .get(format!("{base}/{path}"))
             .query(params)
+            .timeout(Duration::from_secs(10))
             .send()
-            .await?,
-    )
-    .await?;
-    Ok(v["data"].clone())
+            .await
+        {
+            Ok(response) => response,
+            Err(e) if e.is_timeout() || e.is_connect() => {
+                failure = anyhow!("no answer in time, retry shortly");
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let status = response.status();
+        if status.is_success() {
+            return Ok(json_body(response).await?["data"].clone());
+        }
+        let body = response.text().await.unwrap_or_default();
+        let busy = status.as_u16() == 429
+            || status.is_server_error()
+            || (status.as_u16() == 422 && body.contains("Timeout"));
+        if !busy {
+            return Err(anyhow!("HTTP {}", status.as_u16()));
+        }
+        failure = anyhow!("busy (HTTP {}), retry shortly", status.as_u16());
+    }
+    Err(failure)
 }
 fn comment(post: &str, c: &Value) -> String {
     format!(
@@ -77,38 +123,64 @@ fn thread(items: &Value, id: &str, depth: usize, lines: &mut Vec<String>) {
         }
     }
 }
-async fn reddit(r: &Reader, host: &str, path: &[&str]) -> Result<Option<String>> {
-    let rest = if path.first() == Some(&"r") && path.len() >= 2 {
-        &path[2..]
-    } else {
-        path
-    };
-    let (id, reply) = if host == "redd.it" && path.len() == 1 {
-        (path[0], None)
+#[derive(Debug, PartialEq)]
+enum Target<'a> {
+    Post { id: &'a str, reply: Option<&'a str> },
+    Listing(&'a str),
+    Share,
+    Other,
+}
+fn target<'a>(host: &str, path: &[&'a str]) -> Target<'a> {
+    let in_subreddit = path.first() == Some(&"r") && path.len() >= 2;
+    let rest = if in_subreddit { &path[2..] } else { path };
+    if host == "redd.it" && path.len() == 1 {
+        Target::Post {
+            id: path[0],
+            reply: None,
+        }
     } else if rest.len() >= 2 && ["comments", "gallery"].contains(&rest[0]) {
-        (rest[1], rest.get(3..).and_then(|v| v.last()).copied())
-    } else if path.first() == Some(&"r") && path.len() >= 2 {
-        let posts = archive(
-            r,
-            "posts/search",
-            &[("subreddit", path[1]), ("limit", "15"), ("sort", "desc")],
-        )
-        .await?;
-        return Ok(Some(format!(
-            "# r/{}\n\n{}",
-            path[1],
-            list(&posts)
-                .iter()
-                .map(|p| format!(
-                    "- [{}](https://www.reddit.com/comments/{}/)",
-                    val(p, "title"),
-                    val(p, "id")
-                ))
-                .collect::<Vec<_>>()
-                .join("\n")
-        )));
+        Target::Post {
+            id: rest[1],
+            reply: rest.get(3..).and_then(|v| v.last()).copied(),
+        }
+    } else if rest.len() == 2 && rest[0] == "s" {
+        Target::Share
+    } else if in_subreddit && (rest.is_empty() || rest == ["new"]) {
+        Target::Listing(path[1])
     } else {
-        return Ok(None);
+        Target::Other
+    }
+}
+async fn reddit(r: &Reader, host: &str, path: &[&str]) -> Result<Option<String>> {
+    let (id, reply) = match target(host, path) {
+        Target::Post { id, reply } => (id, reply),
+        Target::Listing(subreddit) => {
+            let posts = archive(
+                r,
+                "posts/search",
+                &[("subreddit", subreddit), ("limit", "15"), ("sort", "desc")],
+            )
+            .await?;
+            return Ok(Some(format!(
+                "# r/{subreddit}\n\n{}",
+                list(&posts)
+                    .iter()
+                    .map(|p| format!(
+                        "- [{}](https://www.reddit.com/comments/{}/)",
+                        val(p, "title"),
+                        val(p, "id")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )));
+        }
+        Target::Share => {
+            return Err(Unreadable(
+                "Reddit share links cannot be read. Open the link in a browser and use the full /comments/ URL instead.".into(),
+            )
+            .into());
+        }
+        Target::Other => return Ok(None),
     };
     let post_args = [("ids", id)];
     let replies = async {
@@ -324,4 +396,127 @@ async fn github(r: &Reader, host: &str, p: &[&str]) -> Result<Option<String>> {
         _ => return Ok(None),
     };
     Ok(Some(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, http::StatusCode, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const BUSY: (u16, &str) = (
+        422,
+        r#"{"data":null,"error":"Timeout. Maybe slow down a bit"}"#,
+    );
+    const FOUND: (u16, &str) = (200, r#"{"data":[{"id":"abc"}]}"#);
+
+    /// A stand-in archive that answers each request with the next reply, then repeats the last.
+    async fn serve(replies: Vec<(u16, &'static str)>) -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = Router::new().route(
+            "/api/posts/ids",
+            get(move || {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = replies[n.min(replies.len() - 1)];
+                async move { (StatusCode::from_u16(status).unwrap(), body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, hits)
+    }
+    async fn ask(base: &str) -> Result<Value> {
+        let reader = Reader::new().unwrap();
+        archive_from(
+            &reader,
+            base,
+            Duration::from_millis(5),
+            "posts/ids",
+            &[("ids", "abc")],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn busy_archive_is_retried() {
+        let (base, hits) = serve(vec![BUSY, FOUND]).await;
+        let data = ask(&base).await.unwrap();
+        assert_eq!(data[0]["id"], "abc");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn rejected_request_is_not_retried() {
+        let (base, hits) = serve(vec![(422, r#"{"data":null,"error":"Invalid ids"}"#)]).await;
+        assert_eq!(ask(&base).await.unwrap_err().to_string(), "HTTP 422");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn archive_gives_up_with_the_reason() {
+        let (base, hits) = serve(vec![(503, "")]).await;
+        let error = ask(&base).await.unwrap_err().to_string();
+        assert_eq!(error, "busy (HTTP 503), retry shortly");
+        assert_eq!(hits.load(Ordering::SeqCst), ARCHIVE_ATTEMPTS as usize);
+    }
+
+    #[test]
+    fn reddit_urls_reach_the_right_reader() {
+        let post = |id, reply| Target::Post { id, reply };
+        assert_eq!(
+            target("www.reddit.com", &["r", "rust", "comments", "abc", "title"]),
+            post("abc", None)
+        );
+        assert_eq!(
+            target(
+                "old.reddit.com",
+                &["r", "rust", "comments", "abc", "title", "def"]
+            ),
+            post("abc", Some("def"))
+        );
+        assert_eq!(target("redd.it", &["abc"]), post("abc", None));
+        assert_eq!(
+            target("www.reddit.com", &["gallery", "abc"]),
+            post("abc", None)
+        );
+        assert_eq!(
+            target("www.reddit.com", &["r", "rust"]),
+            Target::Listing("rust")
+        );
+        assert_eq!(
+            target("www.reddit.com", &["r", "rust", "new"]),
+            Target::Listing("rust")
+        );
+    }
+
+    #[test]
+    fn only_a_plain_subreddit_is_a_listing() {
+        // These used to return the newest posts instead of the page that was asked for.
+        let share = ["r", "rust", "s", "AbCdEf"];
+        assert_eq!(target("www.reddit.com", &share), Target::Share);
+        assert_eq!(target("www.reddit.com", &["s", "AbCdEf"]), Target::Share);
+        for path in [
+            &["r", "rust", "top"][..],
+            &["r", "rust", "wiki", "index"],
+            &["user", "someone"],
+            &["r"],
+            &[],
+        ] {
+            assert_eq!(target("www.reddit.com", path), Target::Other, "{path:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn share_link_is_reported_without_a_lookup() {
+        let reader = Reader::new().unwrap();
+        let link = Url::parse("https://www.reddit.com/r/rust/s/AbCdEf").unwrap();
+        let error = read(&reader, &link).await.unwrap_err();
+        assert!(error.is::<Unreadable>());
+        assert!(error.to_string().contains("share links"), "{error}");
+    }
 }

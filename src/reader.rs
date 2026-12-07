@@ -51,6 +51,16 @@ const RENDERED_HTML: &str = r#"(async () => {
     return { html: page.outerHTML, url: location.href };
 })()"#;
 
+/// A failure that no other way of reading the page can fix, so the caller reports it as is.
+#[derive(Debug)]
+pub struct Unreadable(pub String);
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unreadable {}
+
 pub struct Reader {
     pub http: Client,
     browser: Client,
@@ -285,13 +295,18 @@ impl Reader {
                 .and_then(|h| h.to_str().ok())
                 .unwrap_or("")
                 .to_lowercase();
-            ensure!(
-                mime.starts_with("text/")
-                    || ["json", "xml", "yaml", "toml", "javascript"]
-                        .iter()
-                        .any(|v| mime.contains(v)),
-                "Unsupported page content type"
-            );
+            if !(mime.starts_with("text/")
+                || ["json", "xml", "yaml", "toml", "javascript"]
+                    .iter()
+                    .any(|v| mime.contains(v)))
+            {
+                let kind = mime.split(';').next().unwrap_or_default().trim();
+                return Err(Unreadable(format!(
+                    "Cannot read this content type: {}",
+                    if kind.is_empty() { "unknown" } else { kind }
+                ))
+                .into());
+            }
             let raw = String::from_utf8_lossy(&bytes(res, 5_000_000).await?).into_owned();
             if !mime.contains("html") {
                 return Ok(raw);
@@ -389,18 +404,22 @@ impl Reader {
             .context("Page reader is busy")??;
         ensure!(public_url(&u), "A public HTTP or HTTPS URL is required");
         // Source readers only call fixed API hosts, so they must not depend on resolving the page's own host.
-        if let Ok(Some(s)) = sources::read(self, &u).await
-            && !s.trim().is_empty()
-        {
-            return Ok(s);
+        match sources::read(self, &u).await {
+            Ok(Some(s)) if !s.trim().is_empty() => return Ok(s),
+            Err(e) if e.is::<Unreadable>() => return Err(e),
+            _ => {}
         }
         Self::validate(&u).await?;
         let plain = self.plain(u.clone()).await;
-        if let Ok(text) = &plain
-            && !text.trim().is_empty()
-            && (text.len() >= 350 || !text.to_lowercase().contains("javascript"))
-        {
-            return plain;
+        match &plain {
+            Ok(text)
+                if !text.trim().is_empty()
+                    && (text.len() >= 350 || !text.to_lowercase().contains("javascript")) =>
+            {
+                return plain;
+            }
+            Err(e) if e.is::<Unreadable>() => return plain,
+            _ => {}
         }
         self.rendered(&u).await
     }
@@ -535,6 +554,15 @@ mod tests {
         let error = reader.read(page).await.unwrap_err().to_string();
         assert!(error.contains("no-such-host.invalid"), "{error}");
         assert!(!error.contains("name resolution"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn source_readers_run_before_the_dns_check() {
+        // A share link is answered by the Reddit reader, so no lookup of reddit.com happens.
+        let reader = Reader::new().unwrap();
+        let link = Url::parse("https://www.reddit.com/r/rust/s/AbCdEf").unwrap();
+        let error = reader.read(link).await.unwrap_err().to_string();
+        assert!(error.contains("share links"), "{error}");
     }
 
     #[tokio::test]
