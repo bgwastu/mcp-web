@@ -45,6 +45,8 @@ const SEARCH_TTL: Duration = Duration::from_secs(6 * 3600);
 const PAGE_TTL: Duration = Duration::from_secs(30 * 60);
 // Most MCP clients abandon a call after 60 seconds.
 const FETCH_DEADLINE: Duration = Duration::from_secs(55);
+// Reading stops a little earlier so its own error is reported instead of the generic timeout.
+const FETCH_WORK: Duration = Duration::from_secs(52);
 
 struct App {
     http: reqwest::Client,
@@ -172,7 +174,7 @@ impl Mcp {
                     "page",
                     &[url.as_str()],
                     PAGE_TTL,
-                    self.0.reader.read(url.clone()),
+                    self.0.reader.read(url.clone(), start + FETCH_WORK),
                 )
                 .await?;
             Ok(CallToolResult::success(vec![ContentBlock::text(page)]))

@@ -63,6 +63,9 @@ impl std::fmt::Display for Unreadable {
 }
 impl std::error::Error for Unreadable {}
 
+/// The least time a browser render needs to open a page and read it once.
+const MIN_RENDER: Duration = Duration::from_secs(8);
+
 pub struct Reader {
     pub http: Client,
     browser: Client,
@@ -338,19 +341,27 @@ impl Reader {
             .await
             .is_ok_and(|r| r.status().is_success())
     }
-    async fn rendered(&self, u: &Url) -> Result<String> {
-        // A render can hold a tab for about 20 seconds, so parallel fetches have to queue.
-        let permit =
-            tokio::time::timeout(Duration::from_secs(25), self.tabs.clone().acquire_owned())
-                .await
-                .context("Browser is busy. Retry shortly.")??;
+    async fn rendered(&self, u: &Url, deadline: Instant) -> Result<String> {
+        let budget = time_left(deadline);
+        ensure!(
+            budget >= MIN_RENDER,
+            "Too little time was left to open the browser. Retry shortly."
+        );
+        // A render can hold a tab for about 20 seconds, so parallel fetches have to queue,
+        // but never so long that the render itself no longer fits.
+        let permit = tokio::time::timeout(
+            Duration::from_secs(25).min(budget - MIN_RENDER),
+            self.tabs.clone().acquire_owned(),
+        )
+        .await
+        .context("Browser is busy. Retry shortly.")??;
         let api = self.browser.clone();
         let base = self.base.clone();
         let url = u.clone();
         // The task owns the tab until deletion even if its caller disconnects.
         tokio::spawn(async move{
             let _permit=permit;
-            let created=api.post(base.join("tabs")?).json(&json!({"userId":"mcp-web","sessionKey":Uuid::new_v4().to_string(),"url":url.as_str()})).send().await?;
+            let created=api.post(base.join("tabs")?).timeout(time_left(deadline).clamp(Duration::from_secs(1), Duration::from_secs(50))).json(&json!({"userId":"mcp-web","sessionKey":Uuid::new_v4().to_string(),"url":url.as_str()})).send().await?;
             if !created.status().is_success() {
                 return Err(open_failure(created).await);
             }
@@ -358,7 +369,9 @@ impl Reader {
             let id=tab["tabId"].as_str().context("Browser returned no tab")?;
             ensure!(id.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)),"Invalid browser tab");
             let tab=base.join(&format!("tabs/{id}"))?;
-            let until=Instant::now()+Duration::from_secs(15);
+            let now=Instant::now();
+            // Look at least once, even when opening the page used up the time.
+            let until=(now+Duration::from_secs(15)).min(deadline).max(now+Duration::from_secs(1));
             let result=async{
                 let eval=base.join(&format!("tabs/{id}/evaluate"))?;
                 let mut followed_published_link = false;
@@ -415,7 +428,8 @@ impl Reader {
             result
         }).await?
     }
-    pub async fn read(&self, u: Url) -> Result<String> {
+    /// Stages give up at `deadline` with their own error, ahead of the caller's overall timeout.
+    pub async fn read(&self, u: Url, deadline: Instant) -> Result<String> {
         let _slot = tokio::time::timeout(Duration::from_secs(4), self.slots.acquire())
             .await
             .context("Page reader is busy")??;
@@ -427,7 +441,12 @@ impl Reader {
             _ => {}
         }
         Self::validate(&u).await?;
-        let plain = self.plain(u.clone()).await;
+        let plain = tokio::time::timeout(
+            time_left(deadline).min(Duration::from_secs(25)),
+            self.plain(u.clone()),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("The page took too long to answer")));
         match &plain {
             Ok(text)
                 if !text.trim().is_empty()
@@ -438,8 +457,11 @@ impl Reader {
             Err(e) if e.is::<Unreadable>() => return plain,
             _ => {}
         }
-        self.rendered(&u).await
+        self.rendered(&u, deadline).await
     }
+}
+fn time_left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 /// The browser service answers with its own HTTP error when a site cannot be opened.
 async fn open_failure(response: Response) -> anyhow::Error {
@@ -511,10 +533,17 @@ mod tests {
     };
     use reqwest::Url;
     use serde_json::{Value, json};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
     };
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(55)
+    }
 
     /// A stand-in browser service that returns each snapshot in turn, then repeats the last.
     async fn render(create: (StatusCode, Value), snapshots: Vec<Value>) -> (String, usize) {
@@ -544,7 +573,7 @@ mod tests {
         reader.base = Url::parse(&format!("http://{address}")).unwrap();
         let page = Url::parse("https://example.com/").unwrap();
         let text = reader
-            .rendered(&page)
+            .rendered(&page, soon())
             .await
             .unwrap_or_else(|e| e.to_string());
         (text, polls.load(Ordering::SeqCst))
@@ -597,9 +626,18 @@ mod tests {
     async fn unresolvable_host_is_named() {
         let reader = Reader::new().unwrap();
         let page = Url::parse("https://no-such-host.invalid/").unwrap();
-        let error = reader.read(page).await.unwrap_err().to_string();
+        let error = reader.read(page, soon()).await.unwrap_err().to_string();
         assert!(error.contains("no-such-host.invalid"), "{error}");
         assert!(!error.contains("name resolution"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn render_without_time_stops_before_opening_a_tab() {
+        let reader = Reader::new().unwrap();
+        let page = Url::parse("https://example.com/").unwrap();
+        let late = Instant::now() + Duration::from_secs(2);
+        let error = reader.rendered(&page, late).await.unwrap_err().to_string();
+        assert!(error.starts_with("Too little time"), "{error}");
     }
 
     #[tokio::test]
@@ -662,7 +700,7 @@ mod tests {
         // A share link is answered by the Reddit reader, so no lookup of reddit.com happens.
         let reader = Reader::new().unwrap();
         let link = Url::parse("https://www.reddit.com/r/rust/s/AbCdEf").unwrap();
-        let error = reader.read(link).await.unwrap_err().to_string();
+        let error = reader.read(link, soon()).await.unwrap_err().to_string();
         assert!(error.contains("share links"), "{error}");
     }
 
