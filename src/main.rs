@@ -15,7 +15,7 @@ use axum::{
     routing::get,
 };
 use cache::Results;
-use gemini::{Answer, Gemini};
+use gemini::{Answer, Gemini, youtube_url};
 use moka::future::Cache;
 use monitor::Monitor;
 use reader::Reader;
@@ -118,7 +118,7 @@ struct Search {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Fetch {
-    /// Public page to read.
+    /// Public page, document, or YouTube video to read.
     url: String,
 }
 #[tool_router]
@@ -166,7 +166,7 @@ impl Mcp {
         self.finish("search", json!(args), start, response).await
     }
     #[tool(
-        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown. PDF, Word, Excel, PowerPoint and Jupyter files are converted to Markdown too, with a note on top to download the file for the full view.",
+        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown. PDF, Word, Excel, PowerPoint and Jupyter files are converted to Markdown too, with a note on top to download the file for the full view. For a public YouTube video, Gemini returns a Markdown summary with key timestamps.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn fetch(&self, Parameters(args): Parameters<Fetch>) -> CallToolResult {
@@ -175,16 +175,27 @@ impl Mcp {
             ensure!(args.url.len() <= 8192, "URL is too long");
             let url = Reader::url(args.url.trim())?;
             let url = reader::source_url(&self.0.reader.http, url.as_str()).await?;
-            let page: String = self
-                .0
-                .results
-                .get_or_load(
-                    "page",
-                    &[url.as_str()],
-                    PAGE_TTL,
-                    self.0.reader.read(url.clone(), start + FETCH_WORK),
-                )
-                .await?;
+            let page = if let Some(video) = youtube_url(&url) {
+                self.0
+                    .results
+                    .get_or_load(
+                        "youtube",
+                        &[&video],
+                        PAGE_TTL,
+                        self.0.gemini.youtube(&self.0.http, &video),
+                    )
+                    .await?
+            } else {
+                self.0
+                    .results
+                    .get_or_load(
+                        "page",
+                        &[url.as_str()],
+                        PAGE_TTL,
+                        self.0.reader.read(url.clone(), start + FETCH_WORK),
+                    )
+                    .await?
+            };
             Ok(CallToolResult::success(vec![ContentBlock::text(page)]))
         };
         let response = tokio::time::timeout(FETCH_DEADLINE, response)
