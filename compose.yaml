@@ -26,8 +26,8 @@ services:
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
       GOOGLE_BILLING_TABLE: ${GOOGLE_BILLING_TABLE:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
-      HTTP_PROXY: http://warp:1080
-      HTTPS_PROXY: http://warp:1080
+      # socks5h lets the proxy resolve host names, which the old HTTP proxy also did.
+      ALL_PROXY: socks5h://warp:1080
       NO_PROXY: localhost,127.0.0.1,::1,warp
     volumes:
       - data:/data
@@ -59,6 +59,7 @@ services:
     environment:
       CAMOFOX_BIND_HOST: 127.0.0.1
       CAMOFOX_PORT: "9377"
+      PROXY_PROTOCOL: socks5
       PROXY_HOST: warp
       PROXY_PORT: "1080"
       CAMOFOX_CRASH_REPORT_ENABLED: "false"
@@ -72,19 +73,31 @@ services:
       retries: 12
       start_period: 2m
 
+  # https://github.com/ccbkkb/MicroWARP: a SOCKS5 proxy on port 1080 that exits through Cloudflare WARP.
   warp:
-    image: caomingjun/warp:latest
+    image: ghcr.io/ccbkkb/microwarp:latest
     environment:
-      GOST_ARGS: "-L :1080"
-      WARP_SLEEP: "2"
+      # No port is published, so only the services in this file can reach the proxy.
+      ALLOW_NO_AUTH: "1"
     cap_add: [NET_ADMIN]
     sysctls:
       net.ipv4.conf.all.src_valid_mark: "1"
       net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.default.disable_ipv6: "0"
+      net.ipv6.conf.all.forwarding: "1"
     volumes:
-      - warp-data:/var/lib/cloudflare-warp
+      # Keeps the WARP registration, which Cloudflare rate limits if it is redone on every start.
+      - warp-config:/etc/wireguard
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS --max-time 8 --socks5-hostname 127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace | grep -Eq 'warp=(on|plus)'
+      interval: 15s
+      timeout: 10s
+      retries: 6
+      start_period: 60s
 
 volumes:
   data:
-  warp-data:
+  warp-config:
   browser-auth:
