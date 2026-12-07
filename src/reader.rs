@@ -300,29 +300,32 @@ impl Reader {
                 .and_then(|h| h.to_str().ok())
                 .unwrap_or("")
                 .to_lowercase();
-            let pdf = mime.contains("pdf");
-            // Some servers send PDFs as generic binary, so those are read and checked below.
-            let binary = mime.contains("octet-stream");
-            if !(pdf
-                || binary
+            let kind = file_kind(&mime, &url);
+            // Servers often send documents as generic binary, so those are read and checked below.
+            let generic = is_generic(&mime);
+            if !(kind.is_some()
+                || generic
                 || mime.starts_with("text/")
                 || ["json", "xml", "yaml", "toml", "javascript"]
                     .iter()
                     .any(|v| mime.contains(v)))
             {
-                let kind = mime.split(';').next().unwrap_or_default().trim();
-                return Err(Unreadable(format!(
-                    "Cannot read this content type: {}",
-                    if kind.is_empty() { "unknown" } else { kind }
-                ))
-                .into());
+                return Err(unsupported(&mime));
             }
-            let body = bytes(res, if pdf || binary { 15_000_000 } else { 5_000_000 }).await?;
-            if pdf || (binary && body.starts_with(b"%PDF-")) {
-                return pdf_text(body).await;
+            let body = bytes(
+                res,
+                if kind.is_some() || generic {
+                    FILE_LIMIT
+                } else {
+                    5_000_000
+                },
+            )
+            .await?;
+            if let Some(ext) = kind.or_else(|| sniff(&body).filter(|_| generic)) {
+                return document(ext, body).await;
             }
-            if binary {
-                return Err(Unreadable("Cannot read this content type: binary data".into()).into());
+            if generic {
+                return Err(unsupported(&mime));
             }
             let raw = String::from_utf8_lossy(&body).into_owned();
             if !mime.contains("html") {
@@ -448,12 +451,7 @@ impl Reader {
         .await
         .unwrap_or_else(|_| Err(anyhow!("The page took too long to answer")));
         match &plain {
-            Ok(text)
-                if !text.trim().is_empty()
-                    && (text.len() >= 350 || !text.to_lowercase().contains("javascript")) =>
-            {
-                return plain;
-            }
+            Ok(text) if is_answer(text) => return plain,
             Err(e) if e.is::<Unreadable>() => return plain,
             _ => {}
         }
@@ -476,6 +474,111 @@ async fn open_failure(response: Response) -> anyhow::Error {
         ),
         _ => anyhow!("Browser service is unavailable (HTTP {status})"),
     }
+}
+/// Files are largest when they are binary documents, which are read whole and then converted.
+const FILE_LIMIT: usize = 15_000_000;
+/// The converted text is cut here, so a huge spreadsheet cannot fill the response or the cache.
+const TEXT_LIMIT: usize = 1_000_000;
+const NOTICE: &str = "For more full experience, download and see the ";
+
+/// A short page that talks about JavaScript is probably a "turn it on" shell, unlike a converted file.
+fn is_answer(text: &str) -> bool {
+    text.starts_with(NOTICE)
+        || (!text.trim().is_empty()
+            && (text.len() >= 350 || !text.to_lowercase().contains("javascript")))
+}
+fn is_generic(mime: &str) -> bool {
+    mime.is_empty()
+        || mime.contains("octet-stream")
+        || mime.contains("zip")
+        || mime.starts_with("binary/")
+}
+fn unsupported(mime: &str) -> anyhow::Error {
+    let kind = match mime.split(';').next().unwrap_or_default().trim() {
+        "" => "unknown",
+        "application/octet-stream" => "binary data",
+        kind => kind,
+    };
+    Unreadable(format!("Cannot read this content type: {kind}")).into()
+}
+/// The kind of file to convert to text, from its media type or else the name in the URL.
+fn file_kind(mime: &str, url: &Url) -> Option<&'static str> {
+    const BY_TYPE: [(&str, &str); 6] = [
+        ("pdf", "pdf"),
+        ("wordprocessingml.document", "docx"),
+        ("spreadsheetml.sheet", "xlsx"),
+        ("presentationml.presentation", "pptx"),
+        ("ms-excel", "xls"),
+        ("ipynb", "ipynb"),
+    ];
+    if mime.contains("html") {
+        return None;
+    }
+    if let Some((_, ext)) = BY_TYPE.iter().find(|(t, _)| mime.contains(t)) {
+        return Some(ext);
+    }
+    let name = url.path_segments()?.next_back()?;
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    // Notebooks are usually served as plain text, the others only as generic binary.
+    match ext.as_str() {
+        "ipynb" => Some("ipynb"),
+        "pdf" if is_generic(mime) => Some("pdf"),
+        "docx" if is_generic(mime) => Some("docx"),
+        "xlsx" if is_generic(mime) => Some("xlsx"),
+        "xls" if is_generic(mime) => Some("xls"),
+        "pptx" if is_generic(mime) => Some("pptx"),
+        _ => None,
+    }
+}
+/// The kind of a file with no useful media type or name, from its first bytes.
+fn sniff(body: &[u8]) -> Option<&'static str> {
+    if body.starts_with(b"%PDF-") {
+        Some("pdf")
+    } else if body.starts_with(b"PK\x03\x04") {
+        anytomd::detection::detect_zip_format(body)
+    } else {
+        None
+    }
+}
+/// A file as text, led by a note so the reader knows the conversion drops layout and media.
+async fn document(ext: &'static str, body: Vec<u8>) -> Result<String> {
+    let mut text = if ext == "pdf" {
+        pdf_text(body).await?
+    } else {
+        convert(ext, body).await?
+    };
+    if text.len() > TEXT_LIMIT {
+        let mut end = TEXT_LIMIT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("\n\n[The rest of this file is not shown.]");
+    }
+    Ok(format!("{NOTICE}{ext} by yourself.\n\n{text}"))
+}
+async fn convert(ext: &'static str, body: Vec<u8>) -> Result<String> {
+    // A hostile file can stall the parser, which cannot be stopped, so only the wait is bounded.
+    let converted = tokio::time::timeout(
+        Duration::from_secs(25),
+        tokio::task::spawn_blocking(move || {
+            let options = anytomd::ConversionOptions {
+                max_input_bytes: FILE_LIMIT,
+                max_uncompressed_zip_bytes: 100_000_000,
+                ..Default::default()
+            };
+            anytomd::convert_bytes(&body, ext, &options)
+        }),
+    )
+    .await
+    .map_err(|_| Unreadable(format!("This {ext} file took too long to read")))?
+    .map_err(|_| Unreadable(format!("This {ext} file could not be read")))?
+    .map_err(|e| Unreadable(format!("This {ext} file could not be read: {e}")))?;
+    let text = converted.markdown.trim();
+    if text.is_empty() {
+        return Err(Unreadable(format!("This {ext} file has no text to read")).into());
+    }
+    Ok(text.to_owned())
 }
 /// The browser would show its PDF viewer instead of the document, so PDFs are read as text here.
 async fn pdf_text(body: Vec<u8>) -> Result<String> {
@@ -525,7 +628,9 @@ async fn markdown(html: String) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Reader, Unreadable, markdown, pdf_text};
+    use super::{
+        NOTICE, Reader, Unreadable, document, file_kind, is_answer, markdown, pdf_text, sniff,
+    };
     use axum::{
         Json, Router,
         http::StatusCode,
@@ -716,5 +821,178 @@ mod tests {
         let result = markdown(page.to_owned()).await.unwrap();
         assert!(result.contains("# Tasks"));
         assert!(result.contains("Keep a daily task list."));
+    }
+
+    /// A zip archive of stored files, which is all a minimal Office document needs.
+    fn archive(files: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in files {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+    const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+    fn rels(kind: &str, target: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/></Relationships>"#
+        )
+    }
+    fn docx(text: &str) -> Vec<u8> {
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        archive(&[
+            ("[Content_Types].xml", CONTENT_TYPES),
+            ("_rels/.rels", &rels("officeDocument", "word/document.xml")),
+            ("word/document.xml", &body),
+        ])
+    }
+    fn xlsx() -> Vec<u8> {
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Region</t></is></c><c r="B1" t="inlineStr"><is><t>Sales</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>North</t></is></c><c r="B2"><v>42</v></c></row></sheetData></worksheet>"#;
+        let book = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Totals" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        archive(&[
+            ("[Content_Types].xml", CONTENT_TYPES),
+            ("_rels/.rels", &rels("officeDocument", "xl/workbook.xml")),
+            ("xl/workbook.xml", book),
+            (
+                "xl/_rels/workbook.xml.rels",
+                &rels("worksheet", "worksheets/sheet1.xml"),
+            ),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ])
+    }
+    fn pptx() -> Vec<u8> {
+        let slide = r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Launch plan</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let deck = r#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#;
+        archive(&[
+            ("[Content_Types].xml", CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                &rels("officeDocument", "ppt/presentation.xml"),
+            ),
+            ("ppt/presentation.xml", deck),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                &rels("slide", "slides/slide1.xml"),
+            ),
+            ("ppt/slides/slide1.xml", slide),
+        ])
+    }
+    const NOTEBOOK: &str = r##"{"cells":[{"cell_type":"markdown","metadata":{},"source":["# Analysis"]},{"cell_type":"code","metadata":{},"source":["print(1)"],"outputs":[],"execution_count":null}],"metadata":{},"nbformat":4,"nbformat_minor":5}"##;
+
+    #[tokio::test]
+    async fn documents_are_converted_behind_a_notice() {
+        let word = document("docx", docx("Quarterly report")).await.unwrap();
+        assert_eq!(
+            word,
+            "For more full experience, download and see the docx by yourself.\n\nQuarterly report"
+        );
+
+        let sheet = document("xlsx", xlsx()).await.unwrap();
+        assert!(
+            sheet.starts_with(&format!("{NOTICE}xlsx by yourself.")),
+            "{sheet}"
+        );
+        for cell in ["Totals", "Region", "Sales", "North", "42"] {
+            assert!(sheet.contains(cell), "{cell} missing from {sheet}");
+        }
+
+        let deck = document("pptx", pptx()).await.unwrap();
+        assert!(
+            deck.starts_with(&format!("{NOTICE}pptx by yourself.")),
+            "{deck}"
+        );
+        assert!(deck.contains("Launch plan"), "{deck}");
+
+        let notebook = document("ipynb", NOTEBOOK.as_bytes().to_vec())
+            .await
+            .unwrap();
+        assert!(notebook.contains("# Analysis") && notebook.contains("print(1)"));
+
+        let pdf = document("pdf", pdf("Quarterly report")).await.unwrap();
+        assert_eq!(
+            pdf,
+            "For more full experience, download and see the pdf by yourself.\n\nQuarterly report"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_documents_say_why() {
+        let broken = document("docx", b"not a zip".to_vec()).await.unwrap_err();
+        assert!(broken.is::<Unreadable>());
+        assert!(
+            broken
+                .to_string()
+                .starts_with("This docx file could not be read"),
+            "{broken}"
+        );
+
+        let blank = document("docx", docx("")).await.unwrap_err();
+        assert!(blank.to_string().contains("no text"), "{blank}");
+    }
+
+    #[tokio::test]
+    async fn huge_documents_are_cut() {
+        // Two-byte characters make the cut land inside one unless it is moved back.
+        let notebook = format!(
+            r##"{{"cells":[{{"cell_type":"markdown","metadata":{{}},"source":["{}"]}}],"metadata":{{}},"nbformat":4,"nbformat_minor":5}}"##,
+            "é".repeat(600_000)
+        );
+        let text = document("ipynb", notebook.into_bytes()).await.unwrap();
+        assert!(text.len() < 1_100_000, "{}", text.len());
+        assert!(text.ends_with("[The rest of this file is not shown.]"));
+    }
+
+    #[test]
+    fn files_are_recognised_by_type_then_name() {
+        let url = |path: &str| Url::parse(&format!("https://example.com/{path}")).unwrap();
+        let word = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        assert_eq!(file_kind(word, &url("download?id=7")), Some("docx"));
+        assert_eq!(file_kind("application/pdf", &url("a")), Some("pdf"));
+        assert_eq!(
+            file_kind("application/vnd.ms-excel", &url("a")),
+            Some("xls")
+        );
+        // A generic type falls back to the name, and ignores the query string.
+        let name = |path: &str| file_kind("application/octet-stream", &url(path));
+        assert_eq!(name("files/Deck.PPTX?dl=1"), Some("pptx"));
+        assert_eq!(name("files/data.xlsx"), Some("xlsx"));
+        assert_eq!(file_kind("", &url("files/report.pdf")), Some("pdf"));
+        assert_eq!(name("files/data.bin"), None);
+        // A page or a specific type is not overruled by its name.
+        assert_eq!(file_kind("text/html", &url("files/report.pdf")), None);
+        assert_eq!(
+            file_kind("application/json", &url("files/report.pdf")),
+            None
+        );
+        // Notebooks are usually served as plain text.
+        assert_eq!(
+            file_kind("text/plain", &url("nb/analysis.ipynb")),
+            Some("ipynb")
+        );
+        assert_eq!(file_kind("text/plain", &url("nb/analysis.txt")), None);
+    }
+
+    #[test]
+    fn files_are_recognised_by_content() {
+        assert_eq!(sniff(&docx("a")), Some("docx"));
+        assert_eq!(sniff(&xlsx()), Some("xlsx"));
+        assert_eq!(sniff(&pptx()), Some("pptx"));
+        assert_eq!(sniff(&pdf("a")), Some("pdf"));
+        assert_eq!(sniff(&archive(&[("readme.txt", "hi")])), None);
+        assert_eq!(sniff(b"plain bytes"), None);
+    }
+
+    #[test]
+    fn converted_files_are_never_mistaken_for_javascript_shells() {
+        let shell = "Please enable JavaScript to view this page.";
+        assert!(!is_answer(shell));
+        assert!(!is_answer("  \n"));
+        assert!(is_answer(&format!("{NOTICE}docx by yourself.\n\n{shell}")));
+        assert!(is_answer("A short page about rust."));
     }
 }

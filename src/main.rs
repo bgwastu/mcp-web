@@ -166,7 +166,7 @@ impl Mcp {
         self.finish("search", json!(args), start, response).await
     }
     #[tool(
-        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown.",
+        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown. PDF, Word, Excel, PowerPoint and Jupyter files are converted to Markdown too, with a note on top to download the file for the full view.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn fetch(&self, Parameters(args): Parameters<Fetch>) -> CallToolResult {
