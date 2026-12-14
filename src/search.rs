@@ -374,9 +374,10 @@ impl Nodes {
                 error.chars().take(100).collect::<String>()
             );
         }
-        ensure!(!markdown.trim().is_empty(), "empty answer");
+        let markdown = without_page_chrome(&markdown);
+        ensure!(!markdown.is_empty(), "empty answer");
         Ok(Answer {
-            text: google_answer(&job.name, markdown.trim(), &citations),
+            text: google_answer(&job.name, &markdown, &citations),
         })
     }
 }
@@ -386,6 +387,57 @@ fn excluded(url: &str) -> bool {
         u.host_str()
             .is_some_and(|h| h == "medium.com" || h.ends_with(".medium.com"))
     })
+}
+
+/// Drops what Google's page adds around an answer: screen reader highlight
+/// markers, links with no text and a closing offer to do more.
+fn without_page_chrome(markdown: &str) -> String {
+    let mut text = markdown.to_owned();
+    // Google also spaces the end marker away from the punctuation that follows.
+    for mark in [",", ".", ";", ":"] {
+        text = text.replace(&format!(r" \[Highlight end\] {mark}"), mark);
+    }
+    for marker in [r"\[Highlight start\]", r"\[Highlight end\]"] {
+        text = text
+            .replace(&format!("{marker} "), "")
+            .replace(&format!(" {marker}"), "")
+            .replace(marker, "");
+    }
+    // Only web links: `[](int x)` in code is a C++ lambda.
+    let mut from = 0;
+    while let Some(start) = text[from..].find("[](http").map(|i| from + i) {
+        let mut depth = 0;
+        let end = text[start + 2..].find(|c| {
+            depth += match c {
+                '(' => 1,
+                ')' => -1,
+                _ => 0,
+            };
+            depth == 0
+        });
+        match end {
+            Some(end) => text.replace_range(start..start + 2 + end + 1, ""),
+            None => from = start + 2,
+        }
+    }
+    let text = text.trim();
+    if let Some((body, last)) = text.rsplit_once("\n\n") {
+        let last = last.trim_start_matches('*').to_lowercase();
+        let offers = [
+            "want me to ",
+            "would you like ",
+            "do you want me to ",
+            "let me know if ",
+            "if you tell me ",
+            "if you share ",
+            "if you'd like, i ",
+            "if you want, i ",
+        ];
+        if offers.iter().any(|offer| last.starts_with(offer)) {
+            return body.trim_end().to_owned();
+        }
+    }
+    text.to_owned()
 }
 
 fn google_answer(node: &str, markdown: &str, citations: &[String]) -> String {
@@ -549,6 +601,22 @@ mod tests {
             answer.unwrap().text,
             "Source: Google AI Mode, via laptop\n\nHello\n\nSources\n[1] https://example.com/a\n"
         );
+    }
+
+    #[test]
+    fn page_chrome_is_dropped() {
+        let answer = concat!(
+            r"Version \[Highlight start\] [1.0](https://a.dev/) \[Highlight end\] , out now.",
+            "[](https://en.wikipedia.org/wiki/A_(b))\n\n",
+            "Want me to **send a notification**?",
+        );
+        assert_eq!(
+            without_page_chrome(answer),
+            "Version [1.0](https://a.dev/), out now."
+        );
+        let code =
+            "Would you like fries is a phrase.\n\n```cpp\nauto f = [](int x) { return x; };\n```";
+        assert_eq!(without_page_chrome(code), code);
     }
 
     #[tokio::test(start_paused = true)]
