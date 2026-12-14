@@ -18,7 +18,9 @@
   // Shorter than the server's 20 s, so it hears why there is no answer.
   const MAX_WAIT = 18000;
   const POLL = 500;
-  const STABLE = 3000;
+  // Without Google's "finished" sign, how long the text must stay unchanged.
+  // Google can pause for a few seconds in the middle of an answer.
+  const STABLE = 6000;
   const QUOTA = [
     /\byou(?:['`’]ve| have)\s+reached\s+(?:your\s+)?(?:daily\s+)?(?:usage\s+)?limit\b/i,
     /\b(?:daily\s+)?(?:usage\s+)?limit\s+(?:has\s+been\s+)?reached\b/i,
@@ -417,7 +419,9 @@
         signature = markdown;
         changed = Date.now();
       }
-      if (usable && (complete || Date.now() - changed >= STABLE)) {
+      // A heading with nothing under it means the rest has not arrived.
+      const cut = /(^|\n)#{1,6} [^\n]*$/.test(markdown);
+      if (usable && !cut && (complete || Date.now() - changed >= STABLE)) {
         return finish({ markdown, citations });
       }
       // A half-written answer is not sent: it would be cached as if it were whole.
