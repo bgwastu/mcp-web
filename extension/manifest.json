@@ -17,10 +17,12 @@
     "default_popup": "popup.html",
     "default_title": "MCP Web",
     "default_icon": {
-      "16": "icons/16.png",
-      "24": "icons/24.png",
-      "32": "icons/32.png",
-      "48": "icons/48.png"
+      "16": "icons/toolbar/16.png",
+      "20": "icons/toolbar/20.png",
+      "24": "icons/toolbar/24.png",
+      "32": "icons/toolbar/32.png",
+      "40": "icons/toolbar/40.png",
+      "48": "icons/toolbar/48.png"
     }
   },
   "content_scripts": [
