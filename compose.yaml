@@ -23,9 +23,10 @@ services:
       PARALLEL_API_KEY: ${PARALLEL_API_KEY:?required}
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      CAMOFOX_URL: http://camofox:9377
       # socks5h lets the proxy resolve host names, which the old HTTP proxy also did.
       ALL_PROXY: socks5h://warp:1080
-      NO_PROXY: localhost,127.0.0.1,::1,warp
+      NO_PROXY: localhost,127.0.0.1,::1,warp,camofox
     volumes:
       - data:/data
       - browser-auth:/run/browser-auth
@@ -38,7 +39,8 @@ services:
 
   camofox:
     image: ghcr.io/jo-inc/camofox-browser:1.18.1
-    network_mode: service:mcp-web
+    # Stay on the project network when Automata replaces only mcp-web.
+    # The API requires the shared key and has no published host port.
     command:
       - sh
       - -ec
@@ -49,11 +51,10 @@ services:
     volumes:
       - browser-auth:/run/browser-auth:ro
     depends_on:
-      mcp-web:
-        condition: service_started
-        restart: true
+      warp:
+        condition: service_healthy
     environment:
-      CAMOFOX_BIND_HOST: 127.0.0.1
+      CAMOFOX_BIND_HOST: 0.0.0.0
       CAMOFOX_PORT: "9377"
       PROXY_PROTOCOL: socks5
       PROXY_HOST: warp
