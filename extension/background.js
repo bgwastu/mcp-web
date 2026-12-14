@@ -1,0 +1,185 @@
+// Holds the connection to the MCP Web server and runs its searches in hidden frames.
+const PING = 20_000; // also keeps the service worker alive (Chrome 116+)
+const JOB_LIMIT = 19_000;
+
+let socket = null;
+let ping = null;
+let retry = null;
+let delay = 1000;
+let state = "disconnected"; // disconnected | connecting | connected | unauthorized
+const jobs = new Map(); // job id -> timeout
+
+const settings = () => chrome.storage.local.get(["server", "token", "id", "name", "rejected"]);
+
+function send(message) {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+}
+
+async function connect() {
+  const { server, token, id, name, rejected } = await settings();
+  if (!server || !token) return;
+  if (rejected) {
+    state = "unauthorized";
+    return;
+  }
+  if (socket && socket.readyState <= WebSocket.OPEN) return;
+  clearTimeout(retry);
+  state = "connecting";
+  const url = new URL("/ext", server);
+  url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
+  const current = (socket = new WebSocket(url));
+  current.onopen = () => {
+    send({ type: "hello", token, id, name, version: chrome.runtime.getManifest().version });
+    clearInterval(ping);
+    ping = setInterval(() => send({ type: "ping" }), PING);
+  };
+  current.onmessage = ({ data }) => {
+    if (current !== socket) return;
+    const message = JSON.parse(data);
+    if (message.type === "ready") {
+      state = "connected";
+      delay = 1000;
+    } else if (message.type === "search") {
+      search(message.job, message.query);
+    } else if (message.type === "cancel") {
+      close(message.job);
+    }
+  };
+  current.onclose = async (event) => {
+    if (current !== socket) return;
+    socket = null;
+    clearInterval(ping);
+    for (const job of [...jobs.keys()]) close(job);
+    if (event.code === 4001) {
+      // Retrying a refused token is pointless until the user connects again.
+      state = "unauthorized";
+      await chrome.storage.local.set({ rejected: true });
+      return;
+    }
+    state = "disconnected";
+    retry = setTimeout(connect, delay);
+    delay = Math.min(delay * 2, 30_000);
+  };
+}
+
+function disconnect() {
+  const old = socket;
+  socket = null;
+  clearTimeout(retry);
+  clearInterval(ping);
+  old?.close();
+  for (const job of [...jobs.keys()]) close(job);
+  state = "disconnected";
+}
+
+let preparing = null;
+function prepare() {
+  preparing ??= (async () => {
+    // Google refuses to be framed. Lift that only for frames outside any tab, which
+    // are the ones in this extension's offscreen page.
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [1],
+      addRules: [{
+        id: 1,
+        action: {
+          type: "modifyHeaders",
+          responseHeaders: [
+            { header: "x-frame-options", operation: "remove" },
+            { header: "content-security-policy", operation: "remove" },
+          ],
+        },
+        condition: {
+          requestDomains: ["www.google.com"],
+          resourceTypes: ["sub_frame"],
+          tabIds: [chrome.tabs.TAB_ID_NONE],
+        },
+      }],
+    });
+    if (!(await chrome.offscreen.hasDocument())) {
+      await chrome.offscreen.createDocument({
+        url: "offscreen.html",
+        reasons: ["DOM_SCRAPING"],
+        justification: "Read search answers without opening a tab.",
+      });
+    }
+  })().finally(() => (preparing = null));
+  return preparing;
+}
+
+async function search(job, query) {
+  send({ type: "ack", job });
+  jobs.set(job, setTimeout(() => finish(job, { error: "no_answer" }), JOB_LIMIT));
+  try {
+    await prepare();
+    if (!jobs.has(job)) return;
+    const url = `https://www.google.com/search?${new URLSearchParams({ q: query, udm: "50", hl: "en" })}#_oq=${job}`;
+    await chrome.runtime.sendMessage({ target: "offscreen", type: "OPEN_FRAME", key: String(job), url });
+  } catch (error) {
+    finish(job, { error: `browser: ${error.message}` });
+  }
+}
+
+function close(job) {
+  clearTimeout(jobs.get(job));
+  if (!jobs.delete(job)) return;
+  chrome.runtime.sendMessage({ target: "offscreen", type: "CLOSE_FRAME", key: String(job) }).catch(() => {});
+}
+
+function finish(job, { markdown = "", citations = [], error = null }) {
+  if (!jobs.has(job)) return;
+  send({ type: "result", job, markdown, citations, error });
+  close(job);
+}
+
+// A new release is unpacked over this folder by the updater; load it once idle.
+async function reloadIfUpdated() {
+  if (jobs.size) return;
+  try {
+    const file = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    const { version } = await file.json();
+    if (version !== chrome.runtime.getManifest().version) chrome.runtime.reload();
+  } catch {
+    // The folder is being replaced; try again at the next alarm.
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id || message?.target === "offscreen") return;
+  if (message.type === "ANSWER") {
+    // A CAPTCHA page may have lost the job number; it blocks every search anyway.
+    if (message.key) finish(Number(message.key), message);
+    else for (const job of [...jobs.keys()]) finish(job, message);
+    return;
+  }
+  // Everything below is for the popup, not for scripts inside web pages.
+  if (sender.tab || sender.url !== chrome.runtime.getURL("popup.html")) return;
+  (async () => {
+    if (message.type === "CONNECT") {
+      const { id } = await settings();
+      await chrome.storage.local.set({
+        server: message.server,
+        token: message.token,
+        name: message.name,
+        id: id || crypto.randomUUID(),
+        rejected: false,
+      });
+      disconnect();
+      await connect();
+    } else if (message.type === "DISCONNECT") {
+      await chrome.storage.local.remove(["server", "token", "rejected"]);
+      disconnect();
+    }
+    const { server, name, rejected } = await settings();
+    sendResponse({ state: rejected ? "unauthorized" : state, server, name });
+  })();
+  return true;
+});
+
+chrome.alarms.onAlarm.addListener(() => {
+  reloadIfUpdated();
+  connect();
+});
+chrome.alarms.get("wake").then((alarm) => alarm || chrome.alarms.create("wake", { periodInMinutes: 0.5 }));
+chrome.runtime.onStartup.addListener(connect);
+chrome.runtime.onInstalled.addListener(connect);
+connect();

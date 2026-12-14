@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="application-name" content="MCP Web">
 <title>MCP Web</title>
 <style>
   :root { color-scheme: light; --bg: #fafafa; --paper: #fff; --ink: #000; --muted: #606060; --line: #d8d8d8; --soft: #efefef; accent-color: var(--ink); }
@@ -41,16 +42,11 @@
   th { font-weight: 500; white-space: nowrap; }
   .num { text-align: right; }
   table :is(th,td):last-child { padding-right: 0; }
-  .project { overflow-wrap: anywhere; }
-  .usage-card { margin-top: 12px; padding: 16px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
-  .project-name { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
-  .project-meta { display: flex; align-items: center; gap: 12px; }
-  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 18px; margin-top: 14px; }
+  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 18px; margin-top: 12px; padding: 16px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
   .metric span, .metric strong { display: block; }
   .metric span { color: var(--muted); font-size: 13px; }
   .metric strong { margin-top: 3px; font-size: 19px; font-weight: 620; font-variant-numeric: tabular-nums; }
-  .key-state { padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; }
-  .key-state.fail { border-color: currentColor; }
+  h3 { margin: 22px 0 4px; font-size: 15px; font-weight: 600; }
   code, pre, .mono { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; }
   pre { max-height: 28rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; padding: 12px; background: var(--soft); border-radius: 5px; }
   .fail { font-weight: 650; }
@@ -75,8 +71,7 @@
     th { white-space: normal; } .duration { display: none; }
     .connection-row { grid-template-columns: 4rem minmax(0,1fr) auto; gap: 6px; }
     .actions, .controls { gap: 6px; }
-    .metrics { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 14px; }
-    .project-name { flex-direction: column; gap: 2px; }
+    .metrics { gap: 12px; }
   }
 </style>
 </head>
@@ -92,17 +87,15 @@
       <h2 id="usage-heading">Usage</h2>
       <div class="actions"><select id="period" aria-label="Usage period"><option value="month">This month</option><option value="all">All time</option></select><button id="usage-refresh">Refresh</button></div>
     </div>
-    <div class="usage-card">
-      <div class="project-name"><a id="project-link"></a><div class="project-meta"><span>API key</span><span id="key-status" class="key-state">Checking</span><span id="checked"></span></div></div>
-      <div class="metrics">
-        <div class="metric"><span>Free queries left this month</span><strong id="quota-left">—</strong></div>
-        <div class="metric"><span>Queries used this month</span><strong id="quota-used">—</strong></div>
-        <div class="metric"><span>Grounded requests today</span><strong id="grounded-today">—</strong></div>
-        <div class="metric" id="spending-metric"><span>Project spending</span><strong id="project-spend">—</strong></div>
-        <div class="metric"><span>Searches</span><strong id="search-count">—</strong></div>
-      </div>
-      <p class="note" id="usage-note" role="status"></p>
+    <div class="metrics">
+      <div class="metric"><span>Answered by Google AI Mode</span><strong id="google-count">—</strong></div>
+      <div class="metric"><span>Answered by Parallel</span><strong id="parallel-count">—</strong></div>
+      <div class="metric"><span>Browsers online</span><strong id="online-count">—</strong></div>
     </div>
+    <h3>Browsers</h3>
+    <table id="nodes" hidden><thead><tr><th>Name</th><th>Status</th><th>Extension</th><th>Last seen</th></tr></thead><tbody id="node-rows"></tbody></table>
+    <p class="note">To add one, load the extension in Chrome, open this dashboard in that browser, then click the extension’s icon and choose “Connect this browser”.</p>
+    <p class="note" id="usage-note" role="status"></p>
   </section>
 
   <section id="history" aria-labelledby="history-heading" hidden>
@@ -200,9 +193,9 @@
     token = "";
     $("auth").hidden = false;
     $("auth-status").textContent = message;
-    $("quota-left").textContent = $("quota-used").textContent = $("grounded-today").textContent = $("project-spend").textContent = "—";
-    $("search-count").textContent = "—";
-    $("key-status").textContent = "Checking";
+    $("google-count").textContent = $("parallel-count").textContent = $("online-count").textContent = "—";
+    $("node-rows").replaceChildren();
+    $("nodes").hidden = true;
     $("usage-note").textContent = "";
     $("forget").hidden = $("result").hidden = true;
     showPanel();
@@ -340,71 +333,43 @@
   };
 
   const count = new Intl.NumberFormat();
-  const quantity = n => Number.isSafeInteger(n) ? count.format(n) : "—";
 
-  function renderUsage(data, project, report) {
-    const money = ({currency, amount}) => new Intl.NumberFormat("id-ID", {style: "currency", currency}).format(amount);
-    const notes = new Set(data.grounding_error ? [data.grounding_error] : []);
-    const projectLink = $("project-link");
-    projectLink.textContent = project || "Project unavailable";
-    projectLink.href = project ? "https://console.cloud.google.com/apis/api/generativelanguage.googleapis.com/quotas?" + new URLSearchParams({project}) : "#";
-    projectLink.target = "_blank";
-    projectLink.rel = "noreferrer";
-    $("checked").textContent = report?.end ? "Checked " + date.format(new Date(report.end)) : "";
-    const month = report?.monthly_search_queries;
-    $("quota-left").textContent = quantity(month?.free_remaining);
-    $("quota-used").textContent = quantity(month?.used);
-    const daily = (report?.daily || []).filter(q => q.scope === "project");
-    $("grounded-today").textContent = daily.map(q => quantity(q.used) + (q.limit == null ? "" : " / " + quantity(q.limit))).join(", ") || "0";
-    $("spending-metric").hidden = !data.billing_configured;
-    $("project-spend").textContent = report?.spend ? money(report.spend) : "—";
-    if (report?.quota_error) notes.add(report.quota_error + ".");
-    else if (project && data.reporting_connected && month?.used == null) notes.add("Monthly query usage unavailable for " + project + ".");
-    if (!data.reporting_connected) notes.add("Connect Cloud Monitoring to see project usage.");
-    if (report?.billing_error) notes.add(report.billing_error + ".");
-    const key = data.keys.find(k => k.active);
-    const status = $("key-status");
-    status.textContent = key?.status || "Unavailable";
-    status.classList.toggle("fail", !key || ["Invalid or revoked", "Access denied", "Rate limited", "Unreachable"].includes(key.status));
-    $("search-count").textContent = quantity(key?.searches);
-    $("usage-note").textContent = [...notes].join(" ");
+  function nodeStatus(node) {
+    if (!node.online) return "Offline";
+    return node.resting_seconds == null ? "Online" : `Resting ${Math.ceil(node.resting_seconds / 60)} min: ${node.reason}`;
+  }
+
+  function renderUsage(data) {
+    $("google-count").textContent = count.format(data.searches.google);
+    $("parallel-count").textContent = count.format(data.searches.parallel);
+    $("online-count").textContent = count.format(data.nodes.filter(node => node.online).length);
+    $("node-rows").replaceChildren();
+    for (const node of data.nodes) {
+      const row = $("node-rows").insertRow();
+      for (const value of [node.name, nodeStatus(node), node.version || "—", node.online ? "Now" : date.format(node.seen)])
+        row.insertCell().textContent = value;
+    }
+    $("nodes").hidden = !data.nodes.length;
+    $("usage-note").textContent = data.parallel_configured ? "" : "No Parallel API key is set, so search fails when no browser is available.";
   }
 
   let usageRevision = 0;
   async function refreshUsage() {
     const revision = ++usageRevision;
     const { signal } = auth;
-    const period = $("period").value;
     const current = () => !signal.aborted && revision === usageRevision;
-    $("usage-note").textContent = "Loading…";
     try {
-      const data = await (await request("/usage?period=" + period, token, { signal })).json();
-      if (!current()) return;
-      const project = data.keys.find(k => k.active)?.project || "";
-      let report = {};
-      if (project && data.reporting_connected) {
-        try {
-          const url = "/usage?" + new URLSearchParams({source: "google", project, period});
-          report = await (await request(url, token, { signal })).json();
-        } catch (error) {
-          if (error.status === 401) throw error;
-          report = {quota_error: error.message};
-        }
-      }
-      if (data.billing_configured) {
-        const url = "/usage?" + new URLSearchParams({source: "billing", period});
-        const projects = (await (await request(url, token, { signal })).json()).projects;
-        report = {...report, ...projects.find(row => row.project === project)};
-      }
-      if (current()) renderUsage(data, project, report);
+      const data = await (await request("/usage?period=" + $("period").value, token, { signal })).json();
+      if (current()) renderUsage(data);
     } catch (error) {
       if (!current()) return;
-      $("quota-left").textContent = $("quota-used").textContent = $("grounded-today").textContent = $("project-spend").textContent = "—";
       if (error.status === 401) forget(error.message);
       else $("usage-note").textContent = "Usage unavailable. " + error.message;
     }
   }
   $("period").onchange = $("usage-refresh").onclick = refreshUsage;
+  // Browsers come and go, so keep the list current while it is on screen.
+  setInterval(() => { if (token && !$("usage").hidden && !document.hidden) refreshUsage(); }, 5000);
 
   for (const button of document.querySelectorAll("[data-tool]")) {
     button.onclick = () => {

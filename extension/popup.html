@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MCP Web node</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { width: 17rem; margin: 14px; font: 14px/1.5 system-ui, sans-serif; }
+  p { margin: 0 0 10px; overflow-wrap: anywhere; }
+  label { display: block; margin-bottom: 10px; }
+  input { box-sizing: border-box; width: 100%; font: inherit; padding: 4px 8px; }
+  button { font: inherit; padding: 4px 10px; margin-right: 6px; cursor: pointer; }
+</style>
+<p id="status" role="status">Checking…</p>
+<p id="hint"></p>
+<label>Name of this browser<input id="name" maxlength="60" value="Laptop"></label>
+<button id="connect">Connect this browser</button>
+<button id="disconnect" hidden>Disconnect</button>
+<script src="popup.js"></script>

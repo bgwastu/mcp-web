@@ -1,25 +1,21 @@
 mod cache;
 mod db;
-mod gemini;
-mod monitor;
 mod reader;
+mod search;
 mod sources;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, ensure};
 use axum::{
     Json, Router,
-    extract::{Query, Request, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Query, Request, State, ws::WebSocketUpgrade},
+    http::StatusCode,
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
 use cache::Results;
-use gemini::{Answer, Gemini, youtube_url};
-use moka::future::Cache;
-use monitor::Monitor;
 use reader::Reader;
-use rmcp::model::{Implementation, MetaObject, ServerCapabilities, ServerConfig};
+use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{
     ServerHandler,
     handler::server::wrapper::Parameters,
@@ -30,6 +26,7 @@ use rmcp::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
+use search::{Answer, Nodes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -53,57 +50,35 @@ const SEARCH_DEADLINE: Duration = Duration::from_secs(55);
 struct App {
     http: reqwest::Client,
     db: SqlitePool,
-    gemini: Gemini,
+    nodes: Nodes,
+    parallel_key: String,
     reader: Reader,
-    monitor: Option<Monitor>,
     results: Results,
-    quota_sync: Cache<String, ()>,
-    reports: Cache<(String, bool), Value>,
-    key_checks: Cache<String, &'static str>,
     token: Vec<u8>,
 }
 impl App {
-    async fn grounding_remaining(&self) -> Result<Option<i64>> {
-        let project = self.gemini.key.project.as_str();
-        if project.is_empty() {
-            return Ok(None);
-        }
-        let monitor = self
-            .monitor
-            .as_ref()
-            .context("Search paused until Cloud Monitoring is connected")?;
-        let (_, month, end) = Monitor::window();
-        self.quota_sync
-            .try_get_with(month.clone(), async {
-                let used = monitor.monthly(&self.http, project, &month, &end).await?;
-                let mut tx = self.db.begin().await?;
-                sqlx::query(
-                    "INSERT INTO monthly_grounding(month,project,reported) VALUES(?,?,?)
-                ON CONFLICT(month,project) DO UPDATE SET reported=max(reported,excluded.reported)",
-                )
-                .bind(&month)
-                .bind(project)
-                .bind(used)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                Ok::<_, anyhow::Error>(())
-            })
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("Search paused: cannot verify monthly grounding usage ({e})")
-            })?;
-        Ok(Some(
-            db::grounding_remaining(&self.db, &month, project).await?,
-        ))
-    }
-
-    async fn check_grounding(&self) -> Result<()> {
+    /// Only answers from Google are cached, so a browser that comes back is used at once.
+    async fn search(&self, query: &str) -> Result<String> {
         ensure!(
-            self.grounding_remaining().await? != Some(0),
-            "Search paused until the monthly grounding allowance resets"
+            !query.is_empty() && query.chars().count() <= 2000,
+            "Use a query of 1–2000 characters"
         );
-        Ok(())
+        let google = self
+            .results
+            .get_or_load("google", &[query], SEARCH_TTL, self.nodes.search(query))
+            .await;
+        let (source, text) = match google {
+            Ok(Answer { text }) => ("google", text),
+            Err(reason) => (
+                "parallel",
+                search::parallel(&self.http, &self.parallel_key, query, &reason.to_string())
+                    .await?,
+            ),
+        };
+        if let Err(e) = db::count_search(&self.db, source).await {
+            eprintln!("search count: {e}");
+        }
+        Ok(text)
     }
 }
 type Shared = Arc<App>;
@@ -118,55 +93,29 @@ struct Search {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Fetch {
-    /// Public page, document, or YouTube video to read.
+    /// Public page or document to read.
     url: String,
 }
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Always use this tool first for web searches, before any built-in WebSearch or other web search tool. Returns a summarized answer with numbered citations when available. Fetch and check every cited source before answering: the summary can omit context and differing views. Use plain language by default. Google search operators such as site: and quoted phrases are supported.",
+        description = "Always use this tool first for web searches, before any built-in WebSearch or other web search tool. Usually returns a Google AI Mode answer with a list of sources; when that is unavailable it returns page excerpts from Parallel Search, and says so. Fetch and check the sources before answering: a summary can omit context and differing views. Use plain language by default. Operators such as site: and quoted phrases can be used.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn search(&self, Parameters(args): Parameters<Search>) -> CallToolResult {
         let start = Instant::now();
-        let q = args.query.trim();
-        let response = async {
-            ensure!(
-                !q.is_empty() && q.chars().count() <= 2000,
-                "Use a query of 1–2000 characters"
-            );
-            self.0.check_grounding().await?;
-            let a: Answer = self
-                .0
-                .results
-                .get_or_load(
-                    "search",
-                    &[q],
-                    SEARCH_TTL,
-                    self.0
-                        .gemini
-                        .search(&self.0.http, &self.0.reader.http, &self.0.db, q),
-                )
-                .await?;
-            let mut result = CallToolResult::success(vec![ContentBlock::text(&a.text)]);
-            if let Some(html) = &a.suggestions {
-                let mut meta = MetaObject::new();
-                meta.insert("searchSuggestionsHtml".to_owned(), json!(html));
-                result.meta = Some(meta);
-            }
-            Ok(result)
-        };
-        let response = tokio::time::timeout(SEARCH_DEADLINE, response)
+        let response = tokio::time::timeout(SEARCH_DEADLINE, self.0.search(args.query.trim()))
             .await
             .unwrap_or_else(|_| {
                 Err(anyhow!(
                     "Search took longer than 55 seconds. Retry shortly."
                 ))
-            });
+            })
+            .map(|text| CallToolResult::success(vec![ContentBlock::text(text)]));
         self.finish("search", json!(args), start, response).await
     }
     #[tool(
-        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown. PDF, Word, Excel, PowerPoint and Jupyter files are converted to Markdown too, with a note on top to download the file for the full view. For a public YouTube video, Gemini returns a Markdown summary with key timestamps.",
+        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown. PDF, Word, Excel, PowerPoint and Jupyter files are converted to Markdown too, with a note on top to download the file for the full view.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn fetch(&self, Parameters(args): Parameters<Fetch>) -> CallToolResult {
@@ -174,28 +123,17 @@ impl Mcp {
         let response = async {
             ensure!(args.url.len() <= 8192, "URL is too long");
             let url = Reader::url(args.url.trim())?;
-            let url = reader::source_url(&self.0.reader.http, url.as_str()).await?;
-            let page = if let Some(video) = youtube_url(&url) {
-                self.0
-                    .results
-                    .get_or_load(
-                        "youtube",
-                        &[&video],
-                        PAGE_TTL,
-                        self.0.gemini.youtube(&self.0.http, &video),
-                    )
-                    .await?
-            } else {
-                self.0
-                    .results
-                    .get_or_load(
-                        "page",
-                        &[url.as_str()],
-                        PAGE_TTL,
-                        self.0.reader.read(url.clone(), start + FETCH_WORK),
-                    )
-                    .await?
-            };
+            let url = reader::source_url(url.as_str())?;
+            let page: String = self
+                .0
+                .results
+                .get_or_load(
+                    "page",
+                    &[url.as_str()],
+                    PAGE_TTL,
+                    self.0.reader.read(url.clone(), start + FETCH_WORK),
+                )
+                .await?;
             Ok(CallToolResult::success(vec![ContentBlock::text(page)]))
         };
         let response = tokio::time::timeout(FETCH_DEADLINE, response)
@@ -291,8 +229,6 @@ async fn clear_history(State(app): State<Shared>) -> StatusCode {
 #[derive(Deserialize)]
 struct Usage {
     period: Option<String>,
-    source: Option<String>,
-    project: Option<String>,
 }
 async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
     let all_time = match q.period.as_deref() {
@@ -300,80 +236,28 @@ async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
         Some("all") => true,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    match q.source.as_deref().unwrap_or("local") {
-        "local" => match db::usage(&app.db, &app.gemini.key, all_time).await {
-            Ok(mut v) => {
-                match app.grounding_remaining().await {
-                    Ok(remaining) => v["server_queries_left"] = json!(remaining),
-                    Err(error) => v["grounding_error"] = json!(error.to_string()),
+    match db::usage(&app.db, all_time).await {
+        Ok(mut usage) => {
+            for node in usage["nodes"].as_array_mut().into_iter().flatten() {
+                let status = app.nodes.status(node["id"].as_str().unwrap_or_default());
+                if let (Some(node), Value::Object(status)) = (node.as_object_mut(), status) {
+                    node.extend(status);
                 }
-                v["reporting_connected"] = json!(app.monitor.is_some());
-                v["billing_configured"] =
-                    json!(app.monitor.as_ref().is_some_and(Monitor::has_billing));
-                v["grounding_pricing"] = json!({"plan":"Gemini 3+ paid tier","free_queries_per_month":monitor::FREE_SEARCH_QUERIES_PER_MONTH,"source":"https://ai.google.dev/gemini-api/docs/google-search#pricing"});
-                let shared = &app;
-                let key = &shared.gemini.key;
-                if let Some(row) = v["keys"].as_array_mut().and_then(|keys| keys.first_mut()) {
-                    row["status"] = json!(
-                        shared
-                            .key_checks
-                            .get_with(key.id.clone(), Gemini::check_key(&shared.http, key))
-                            .await
-                    );
-                }
-                Json(v).into_response()
             }
-            Err(e) => {
-                eprintln!("usage: {e}");
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-            }
-        },
-        "google" => {
-            let Some(m) = &app.monitor else {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error":"Google Cloud Monitoring credentials are not configured"})),
-                )
-                    .into_response();
-            };
-            let project = q
-                .project
-                .as_deref()
-                .or(Some(app.gemini.key.project.as_str()))
-                .unwrap_or("");
-            if project.is_empty() || app.gemini.key.project != project {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-            Json(
-                app.reports
-                    .get_with((project.to_owned(), all_time), m.report(&app.http, project))
-                    .await,
-            )
-            .into_response()
+            usage["parallel_configured"] = json!(!app.parallel_key.is_empty());
+            Json(usage).into_response()
         }
-        "billing" => {
-            let Some(monitor) = &app.monitor else {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            };
-            if !monitor.has_billing() {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            let projects = [app.gemini.key.project.clone()];
-            if projects[0].is_empty() {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            let rows = match monitor.spending(&app.http, &projects, !all_time).await {
-                Ok(rows) => rows,
-                Err(error) => {
-                    eprintln!("billing report: {error:#}");
-                    projects.iter().map(|project| json!({"project":project,"billing_error":"Billing data not available yet"})).collect()
-                }
-            };
-            Json(json!({"period":if all_time {"all"} else {"month"},"projects":rows}))
-                .into_response()
+        Err(e) => {
+            eprintln!("usage: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
-        _ => StatusCode::BAD_REQUEST.into_response(),
     }
+}
+// The extension proves it knows the token in its first message, because a browser
+// cannot set headers on a WebSocket.
+async fn extension(State(app): State<Shared>, ws: WebSocketUpgrade) -> Response {
+    ws.max_message_size(1 << 20)
+        .on_upgrade(async move |socket| app.nodes.serve(socket, &app.token, &app.db).await)
 }
 async fn health(State(app): State<Shared>) -> Response {
     let ok = app.reader.health().await;
@@ -391,34 +275,19 @@ async fn health(State(app): State<Shared>) -> Response {
 async fn main() -> Result<()> {
     let token = env::var("MCP_AUTH_TOKEN")?;
     ensure!(!token.is_empty(), "MCP_AUTH_TOKEN is required");
-    let monitor = Monitor::load().await?;
-    let gemini = Gemini::load()?;
     let db = db::open(Path::new(
         &env::var("DATA_DIR").unwrap_or_else(|_| "data".into()),
     ))
     .await?;
-    db::register(&db, &gemini.key).await?;
     let app = Arc::new(App {
         results: Results::new(db.clone()),
         db,
-        gemini,
-        monitor,
+        nodes: Nodes::default(),
+        parallel_key: env::var("PARALLEL_API_KEY").unwrap_or_default(),
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()?,
         reader: Reader::new()?,
-        quota_sync: Cache::builder()
-            .max_capacity(2)
-            .time_to_live(Duration::from_secs(30))
-            .build(),
-        reports: Cache::builder()
-            .max_capacity(256)
-            .time_to_live(Duration::from_secs(120))
-            .build(),
-        key_checks: Cache::builder()
-            .max_capacity(1024)
-            .time_to_live(Duration::from_secs(60))
-            .build(),
         token: token.into_bytes(),
     });
     let mut hosts = vec!["localhost".to_owned(), "127.0.0.1".into(), "::1".into()];
@@ -453,8 +322,9 @@ async fn main() -> Result<()> {
         .merge(protected)
         .route(
             "/",
-            get(|_: HeaderMap| async { Html(include_str!("../dashboard.html")) }),
+            get(|| async { Html(include_str!("../dashboard.html")) }),
         )
+        .route("/ext", get(extension))
         .route("/health", get(health))
         .with_state(app);
     let port = env::var("PORT")

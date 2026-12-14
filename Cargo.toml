@@ -1,17 +1,13 @@
 [package]
 name = "mcp-web"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2024"
 publish = false
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 chrono = "0.4"
-chrono-tz = "0.10"
-gcp_auth = "0.13"
-futures-util = "0.3"
-regex = "1"
 htmd = "0.7"
 moka = { version = "0.12", features = ["future"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "system-proxy", "stream", "socks"] }
@@ -28,6 +24,7 @@ pdf-extract = "0.12.1"
 anytomd = { version = "1", default-features = false }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 zip = { version = "9", default-features = false }
 
 [profile.dev]

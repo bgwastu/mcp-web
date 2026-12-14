@@ -1,0 +1,29 @@
+name: Release extension
+on:
+  push:
+    branches: [main]
+    paths: ["extension/**", ".github/workflows/extension.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release-extension
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set the version and package
+        run: |
+          version="1.0.$GITHUB_RUN_NUMBER"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          jq --arg version "$version" '.version = $version' extension/manifest.json > manifest.json
+          mv manifest.json extension/manifest.json
+          cd extension && zip -r ../mcp-web-extension.zip .
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "extension-v$VERSION" mcp-web-extension.zip \
+            --target "$GITHUB_SHA" --title "Extension $VERSION" --notes "Built from $GITHUB_SHA."

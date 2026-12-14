@@ -21,10 +21,8 @@ services:
     environment:
       DATA_DIR: ${DATA_DIR:-/data}
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?required}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:?required}
-      GOOGLE_PROJECT_ID: ${GOOGLE_PROJECT_ID:?required}
+      PARALLEL_API_KEY: ${PARALLEL_API_KEY:?required}
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
-      GOOGLE_BILLING_TABLE: ${GOOGLE_BILLING_TABLE:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       # socks5h lets the proxy resolve host names, which the old HTTP proxy also did.
       ALL_PROXY: socks5h://warp:1080
@@ -32,7 +30,6 @@ services:
     volumes:
       - data:/data
       - browser-auth:/run/browser-auth
-      - ${GOOGLE_CREDENTIALS_DIR:-./google}:/run/google:ro
     healthcheck:
       test: [CMD, curl, -fsS, --noproxy, "*", http://127.0.0.1:3000/health]
       interval: 5s

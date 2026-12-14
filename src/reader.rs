@@ -109,8 +109,8 @@ fn public_url(u: &Url) -> bool {
             url::Host::Ipv6(ip) => public_ip(IpAddr::V6(ip)),
         })
 }
-/// Read only Google's redirect headers. The client has automatic redirects disabled.
-pub async fn source_url(http: &Client, raw: &str) -> Result<Url> {
+/// Unwrap Google's result links and drop tracking parameters.
+pub fn source_url(raw: &str) -> Result<Url> {
     let mut url = Url::parse(raw)?;
     for _ in 0..4 {
         ensure!(public_url(&url), "Invalid source URL");
@@ -123,76 +123,52 @@ pub async fn source_url(http: &Client, raw: &str) -> Result<Url> {
             url = Url::parse(&target)?;
             continue;
         }
-        let wrapper = url.host_str() == Some("vertexaisearch.cloud.google.com")
-            && url.path().starts_with("/grounding-api-redirect/");
-        if !wrapper {
-            if let Some(query) = url.query() {
-                let signed = url.query_pairs().any(|(k, _)| {
-                    matches!(
-                        k.to_ascii_lowercase().as_str(),
-                        "signature"
-                            | "sig"
-                            | "x-amz-signature"
-                            | "x-goog-signature"
-                            | "policy"
-                            | "key-pair-id"
-                    )
-                });
-                if !signed {
-                    let kept: Vec<_> = query
-                        .split('&')
-                        .filter(|pair| {
-                            let name = pair
-                                .split('=')
-                                .next()
-                                .unwrap_or_default()
-                                .to_ascii_lowercase();
-                            !name.starts_with("utm_")
-                                && !matches!(
-                                    name.as_str(),
-                                    "gclid"
-                                        | "dclid"
-                                        | "fbclid"
-                                        | "msclkid"
-                                        | "mc_cid"
-                                        | "mc_eid"
-                                        | "gbraid"
-                                        | "wbraid"
-                                        | "igshid"
-                                        | "srsltid"
-                                )
-                        })
-                        .collect();
-                    let clean = kept.join("&");
-                    if clean != query {
-                        url.set_query((!clean.is_empty()).then_some(&clean));
-                    }
+        if let Some(query) = url.query() {
+            let signed = url.query_pairs().any(|(k, _)| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "signature"
+                        | "sig"
+                        | "x-amz-signature"
+                        | "x-goog-signature"
+                        | "policy"
+                        | "key-pair-id"
+                )
+            });
+            if !signed {
+                let kept: Vec<_> = query
+                    .split('&')
+                    .filter(|pair| {
+                        let name = pair
+                            .split('=')
+                            .next()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        !name.starts_with("utm_")
+                            && !matches!(
+                                name.as_str(),
+                                "gclid"
+                                    | "dclid"
+                                    | "fbclid"
+                                    | "msclkid"
+                                    | "mc_cid"
+                                    | "mc_eid"
+                                    | "gbraid"
+                                    | "wbraid"
+                                    | "igshid"
+                                    | "srsltid"
+                            )
+                    })
+                    .collect();
+                let clean = kept.join("&");
+                if clean != query {
+                    url.set_query((!clean.is_empty()).then_some(&clean));
                 }
             }
-            return Ok(url);
         }
-        ensure!(
-            url.scheme() == "https" && url.port_or_known_default() == Some(443),
-            "Invalid grounding redirect"
-        );
-        let response = http
-            .get(url.clone())
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await?;
-        ensure!(
-            response.status().is_redirection(),
-            "Google did not provide a publisher URL"
-        );
-        url = url.join(
-            response
-                .headers()
-                .get("location")
-                .context("Missing publisher URL")?
-                .to_str()?,
-        )?;
+        return Ok(url);
     }
-    bail!("Too many grounding redirects")
+    bail!("Too many redirect wrappers")
 }
 
 pub async fn bytes(mut r: Response, max: usize) -> Result<Vec<u8>> {
@@ -212,6 +188,11 @@ pub async fn bytes(mut r: Response, max: usize) -> Result<Vec<u8>> {
     }
     Ok(buf)
 }
+/// The items of a JSON array, or none if it is not one.
+pub fn list(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
 pub async fn json_body(r: Response) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes(r, 6_000_000).await?)?)
 }

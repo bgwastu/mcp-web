@@ -1,7 +1,4 @@
-use crate::{
-    gemini::list,
-    reader::{Reader, Unreadable, bytes, json_body},
-};
+use crate::reader::{Reader, Unreadable, bytes, json_body, list};
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::Url;
 use serde_json::{Value, json};
