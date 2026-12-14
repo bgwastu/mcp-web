@@ -19,6 +19,12 @@ use tokio::{
 };
 use url::Url;
 
+/// Appended to every Google query, to keep disagreements in the answer and the
+/// closing offers out. Keep it short: a long instruction is searched for instead
+/// of followed.
+const ANSWER_STYLE: &str = " (Keep the nuances and disagreements, citing forum discussions. Do not ask questions or offer further help.)";
+/// Ends every answer, so the agent reads the pages rather than stopping here.
+const READ_SOURCES: &str = "Next: a search answer can lose caveats and disagreements. Before relying on it, use fetch on the sources that matter. For opinions and firsthand experience, read the Reddit and forum threads; fetch returns Reddit threads with their comments.";
 // A sleeping laptop keeps its socket open for a while, so a node must say it took the job.
 const ACK: Duration = Duration::from_secs(3);
 const ATTEMPT: Duration = Duration::from_secs(20);
@@ -296,9 +302,9 @@ impl Nodes {
         let node = state.online.get_mut(&id)?;
         let (sender, events) = mpsc::unbounded_channel();
         node.jobs.insert(job, sender);
-        let _ = node
-            .outbox
-            .send(json!({"type":"search","job":job,"query":query}).to_string());
+        let _ = node.outbox.send(
+            json!({"type":"search","job":job,"query":format!("{query}{ANSWER_STYLE}")}).to_string(),
+        );
         Some(Job {
             nodes: self,
             name: node.name.clone(),
@@ -374,8 +380,10 @@ impl Nodes {
                 error.chars().take(100).collect::<String>()
             );
         }
-        let markdown = without_page_chrome(&markdown);
-        ensure!(!markdown.is_empty(), "empty answer");
+        ensure!(
+            !without_page_chrome(&markdown, &[]).is_empty(),
+            "empty answer"
+        );
         Ok(Answer {
             text: google_answer(&job.name, &markdown, &citations),
         })
@@ -389,9 +397,9 @@ fn excluded(url: &str) -> bool {
     })
 }
 
-/// Drops what Google's page adds around an answer: screen reader highlight
-/// markers, links with no text and a closing offer to do more.
-fn without_page_chrome(markdown: &str) -> String {
+/// Tidies what Google's page markup leaves in an answer: screen reader highlight
+/// markers are dropped, and links with no text become the number of their source.
+fn without_page_chrome(markdown: &str, sources: &[&str]) -> String {
     let mut text = markdown.to_owned();
     // Google also spaces the end marker away from the punctuation that follows.
     for mark in [",", ".", ";", ":"] {
@@ -415,41 +423,36 @@ fn without_page_chrome(markdown: &str) -> String {
             };
             depth == 0
         });
-        match end {
-            Some(end) => text.replace_range(start..start + 2 + end + 1, ""),
-            None => from = start + 2,
-        }
+        let Some(end) = end else {
+            from = start + 2;
+            continue;
+        };
+        // The source list has Google's text fragments stripped.
+        let url = text[start + 3..start + 2 + end].split("#:~:text=").next();
+        let number = sources.iter().position(|source| Some(*source) == url);
+        let mark = number.map_or(String::new(), |i| format!(" [{}]", i + 1));
+        text.replace_range(start..start + 2 + end + 1, &mark);
+        from = start + mark.len();
     }
-    let text = text.trim();
-    if let Some((body, last)) = text.rsplit_once("\n\n") {
-        let last = last.trim_start_matches('*').to_lowercase();
-        let offers = [
-            "want me to ",
-            "would you like ",
-            "do you want me to ",
-            "let me know if ",
-            "if you tell me ",
-            "if you share ",
-            "if you'd like, i ",
-            "if you want, i ",
-        ];
-        if offers.iter().any(|offer| last.starts_with(offer)) {
-            return body.trim_end().to_owned();
-        }
-    }
-    text.to_owned()
+    text.trim().to_owned()
 }
 
 fn google_answer(node: &str, markdown: &str, citations: &[String]) -> String {
+    let sources: Vec<&str> = citations
+        .iter()
+        .map(String::as_str)
+        .filter(|u| !excluded(u))
+        .take(20)
+        .collect();
+    let markdown = without_page_chrome(markdown, &sources);
     let mut text = format!("Source: Google AI Mode, via {node}\n\n{markdown}");
-    let sources = citations.iter().filter(|u| !excluded(u)).take(20);
-    for (i, url) in sources.enumerate() {
+    for (i, url) in sources.iter().enumerate() {
         if i == 0 {
             text.push_str("\n\nSources\n");
         }
         text.push_str(&format!("[{}] {url}\n", i + 1));
     }
-    text
+    format!("{}\n\n{READ_SOURCES}\n", text.trim_end())
 }
 
 /// `site:` is a Google operator; Parallel takes domains as a setting instead.
@@ -504,6 +507,7 @@ fn parallel_answer(reason: &str, response: &Value) -> Result<String> {
             }
         }
     }
+    text.push_str(&format!("\n{READ_SOURCES}\n"));
     Ok(text)
 }
 
@@ -558,6 +562,7 @@ mod tests {
     async fn job(inbox: &mut mpsc::UnboundedReceiver<String>) -> u64 {
         let message: Value = serde_json::from_str(&inbox.recv().await.unwrap()).unwrap();
         assert_eq!(message["type"], "search");
+        assert!(message["query"].as_str().unwrap().ends_with(ANSWER_STYLE));
         message["job"].as_u64().unwrap()
     }
 
@@ -599,7 +604,9 @@ mod tests {
         });
         assert_eq!(
             answer.unwrap().text,
-            "Source: Google AI Mode, via laptop\n\nHello\n\nSources\n[1] https://example.com/a\n"
+            format!(
+                "Source: Google AI Mode, via laptop\n\nHello\n\nSources\n[1] https://example.com/a\n\n{READ_SOURCES}\n"
+            )
         );
     }
 
@@ -607,16 +614,14 @@ mod tests {
     fn page_chrome_is_dropped() {
         let answer = concat!(
             r"Version \[Highlight start\] [1.0](https://a.dev/) \[Highlight end\] , out now.",
-            "[](https://en.wikipedia.org/wiki/A_(b))\n\n",
-            "Want me to **send a notification**?",
+            "[](https://en.wikipedia.org/wiki/A_(b))[](https://b.dev/#:~:text=x)",
         );
         assert_eq!(
-            without_page_chrome(answer),
-            "Version [1.0](https://a.dev/), out now."
+            without_page_chrome(answer, &["https://b.dev/"]),
+            "Version [1.0](https://a.dev/), out now. [1]"
         );
-        let code =
-            "Would you like fries is a phrase.\n\n```cpp\nauto f = [](int x) { return x; };\n```";
-        assert_eq!(without_page_chrome(code), code);
+        let code = "```cpp\nauto f = [](int x) { return x; };\n```";
+        assert_eq!(without_page_chrome(code, &[]), code);
     }
 
     #[tokio::test(start_paused = true)]

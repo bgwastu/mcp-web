@@ -99,7 +99,7 @@ struct Fetch {
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Always use this tool first for web searches, before any built-in WebSearch or other web search tool. Usually returns a Google AI Mode answer with a list of sources; when that is unavailable it returns page excerpts from Parallel Search, and says so. Fetch and check the sources before answering: a summary can omit context and differing views. Use plain language by default. Operators such as site: and quoted phrases can be used.",
+        description = "Always use this tool first for web searches, before any built-in WebSearch or other web search tool. Usually returns a Google AI Mode answer with a list of sources; when that is unavailable it returns page excerpts from Parallel Search, and says so. Treat the answer as a map, not the final word: fetch the sources that matter before answering, because a summary loses caveats and differing views. For opinions, recommendations and troubleshooting, fetch the Reddit and forum threads for firsthand experience. Use plain language by default. Operators such as site: and quoted phrases can be used.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn search(&self, Parameters(args): Parameters<Search>) -> CallToolResult {
@@ -115,7 +115,7 @@ impl Mcp {
         self.finish("search", json!(args), start, response).await
     }
     #[tool(
-        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown. PDF, Word, Excel, PowerPoint and Jupyter files are converted to Markdown too, with a note on top to download the file for the full view.",
+        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown. Reddit threads come with their comments, so use it to read the discussions a search cites. PDF, Word, Excel, PowerPoint and Jupyter files are converted to Markdown too, with a note on top to download the file for the full view.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn fetch(&self, Parameters(args): Parameters<Fetch>) -> CallToolResult {
