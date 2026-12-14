@@ -86,7 +86,11 @@ struct State {
 }
 
 #[derive(Default)]
-pub struct Nodes(Mutex<State>);
+pub struct Nodes {
+    state: Mutex<State>,
+    // Serialize registration and removal across SQLite and the live socket map.
+    registration: tokio::sync::Mutex<()>,
+}
 
 struct Job<'a> {
     nodes: &'a Nodes,
@@ -111,7 +115,7 @@ impl Drop for Job<'_> {
 
 impl Nodes {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Run one extension connection until it closes.
@@ -140,10 +144,27 @@ impl Nodes {
         };
         let version: String = hello.version.chars().take(30).collect();
         let (outbox, mut inbox) = mpsc::unbounded_channel();
-        let connection = self.join(&hello.id, &name, outbox);
-        if let Err(e) = db::saw_node(db, &hello.id, &name, &version).await {
-            eprintln!("node write: {e}");
+        let guard = self.registration.lock().await;
+        match db::saw_node(db, &hello.id, &name, &version).await {
+            Ok(true) => (),
+            Ok(false) => {
+                drop(guard);
+                // Older extensions also stop reconnecting on 4001.
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 4001,
+                        reason: "removed".into(),
+                    })))
+                    .await;
+                return;
+            }
+            Err(e) => {
+                eprintln!("node write: {e}");
+                return;
+            }
         }
+        let connection = self.join(&hello.id, &name, outbox);
+        drop(guard);
         let mut alive = socket
             .send(Message::Text(json!({"type":"ready"}).to_string().into()))
             .await
@@ -175,10 +196,20 @@ impl Nodes {
                 },
             }
         }
-        self.leave(&hello.id, connection);
-        if let Err(e) = db::saw_node(db, &hello.id, &name, &version).await {
+        let _guard = self.registration.lock().await;
+        if self.leave(&hello.id, connection)
+            && let Err(e) = db::saw_node(db, &hello.id, &name, &version).await
+        {
             eprintln!("node write: {e}");
         }
+    }
+
+    pub async fn remove(&self, db: &SqlitePool, id: &str) -> Result<()> {
+        let _guard = self.registration.lock().await;
+        db::remove_node(db, id).await?;
+        // Dropping the senders ends the socket loop and releases waiting searches.
+        self.state().online.remove(id);
+        Ok(())
     }
 
     fn join(&self, id: &str, name: &str, outbox: mpsc::UnboundedSender<String>) -> u64 {
@@ -197,7 +228,7 @@ impl Nodes {
         connection
     }
 
-    fn leave(&self, id: &str, connection: u64) {
+    fn leave(&self, id: &str, connection: u64) -> bool {
         let mut state = self.state();
         if state
             .online
@@ -205,7 +236,9 @@ impl Nodes {
             .is_some_and(|n| n.connection == connection)
         {
             state.online.remove(id);
+            return true;
         }
+        false
     }
 
     fn deliver(&self, id: &str, message: FromNode) {
@@ -241,6 +274,7 @@ impl Nodes {
             .filter(|(until, _)| *until > Instant::now());
         json!({
             "online": state.online.contains_key(id),
+            "active": state.online.get(id).map_or(0, |n| n.jobs.len()),
             "resting_seconds": rest.map(|(until, _)| (*until - Instant::now()).as_secs()),
             "reason": rest.map(|(_, reason)| reason),
         })
@@ -473,6 +507,33 @@ mod tests {
         let message: Value = serde_json::from_str(&inbox.recv().await.unwrap()).unwrap();
         assert_eq!(message["type"], "search");
         message["job"].as_u64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn removal_closes_jobs_and_blocks_stale_reconnects() {
+        let dir = std::env::temp_dir().join(format!("mcp-removal-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = db::open(&dir).await.unwrap();
+        let nodes = Nodes::default();
+        assert!(db::saw_node(&db, "a", "Laptop", "1").await.unwrap());
+        let mut inbox = join(&nodes, "a");
+        let mut pending = nodes.assign("test", &[]).unwrap();
+        job(&mut inbox).await;
+        nodes.remove(&db, "a").await.unwrap();
+        assert!(inbox.recv().await.is_none());
+        assert!(pending.events.recv().await.is_none());
+        assert!(nodes.assign("test", &[]).is_none());
+        assert!(!db::saw_node(&db, "a", "Laptop", "1").await.unwrap());
+        assert!(db::saw_node(&db, "b", "Laptop", "2").await.unwrap());
+        assert_eq!(
+            db::usage(&db, true).await.unwrap()["nodes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        db.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(start_paused = true)]

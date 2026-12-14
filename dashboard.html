@@ -4,33 +4,34 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="application-name" content="MCP Web">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
 <title>MCP Web</title>
 <style>
-  :root { color-scheme: light; --bg: #fafafa; --paper: #fff; --ink: #000; --muted: #606060; --line: #d8d8d8; --soft: #efefef; accent-color: var(--ink); }
-  @media (prefers-color-scheme: dark) { :root { color-scheme: dark; --bg: #101010; --paper: #181818; --ink: #f4f4f4; --muted: #aaa; --line: #383838; --soft: #262626; } }
+  :root { color-scheme: light; --bg: #F5F7FF; --paper: #fff; --ink: #171E38; --muted: #555F78; --line: #DDE2F3; --soft: #EDF0FF; --accent: #304FFE; --alt: #FFB4AB; --danger: #b53144; --warn: #996013; accent-color: var(--accent); }
+  @media (prefers-color-scheme: dark) { :root { color-scheme: dark; --accent: #B8C4FF; --alt: #FFB4AB; --danger: #ff90a1; --warn: #f3c781; --bg: #0F1324; --paper: #191F36; --ink: #f4f4f4; --muted: #aaa; --line: #353E5B; --soft: #252E4B; } }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; color: var(--ink); background: var(--bg); font: 15px/1.5 system-ui, sans-serif; }
-  main { max-width: 66rem; margin: auto; padding: 34px clamp(16px,4vw,48px) 72px; }
+  main { max-width: 66rem; margin: auto; padding: 18px clamp(16px,4vw,48px) 40px; }
   header, .bar, .actions, nav, .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   header, .bar { justify-content: space-between; }
-  header { padding-bottom: 16px; }
+  header { padding-bottom: 6px; }
   h1, h2, p { margin: 0; }
   h1 { font-size: 17px; letter-spacing: -.035em; }
   h2 { font-size: 19px; letter-spacing: -.035em; font-weight: 620; }
   nav { gap: 24px; border-bottom: 1px solid var(--line); }
   nav a { padding: 8px 0; border-bottom: 2px solid transparent; margin-bottom: -1px; color: var(--muted); text-decoration: none; }
-  nav a[aria-current] { border-color: var(--ink); color: var(--ink); font-weight: 600; }
-  section { margin-top: 28px; }
-  button, select, input { font: inherit; color: inherit; min-height: 34px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--paper); }
+  nav a[aria-current] { border-color: var(--accent); color: var(--accent); font-weight: 650; }
+  section { margin-top: 16px; }
+  button, select, input { font: inherit; color: inherit; min-height: 34px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); }
   select { appearance: none; padding-right: 2.25rem; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23606060' stroke-width='1.5'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 10px center; }
   @media (prefers-color-scheme: dark) { select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23aaaaaa' stroke-width='1.5'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E"); } }
   input { min-width: 0; }
   button, select, summary { cursor: pointer; }
   button:hover, summary:hover { background: var(--soft); }
-  button.primary:hover, .seg button[aria-pressed="true"]:hover { color: var(--bg); background: var(--ink); border-color: var(--ink); }
+  button.primary:hover, .seg button[aria-pressed="true"]:hover { color: var(--bg); background: var(--accent); border-color: var(--accent); }
   button:disabled { opacity: .45; cursor: default; }
-  .primary, .seg [aria-pressed=true] { color: var(--bg); background: var(--ink); border-color: var(--ink); }
+  .primary, .seg [aria-pressed=true] { color: var(--bg); background: var(--accent); border-color: var(--accent); }
   .link { border-color: transparent; background: transparent; color: var(--muted); }
   a { color: var(--ink); text-underline-offset: 3px; }
   :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
@@ -38,17 +39,59 @@
   .note:not(:empty) { margin-top: 10px; }
   .scroll { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
-  th, td { text-align: left; padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th, td { text-align: left; padding: 7px 12px 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-weight: 500; white-space: nowrap; }
   .num { text-align: right; }
   table :is(th,td):last-child { padding-right: 0; }
-  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 18px; margin-top: 12px; padding: 16px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
-  .metric span, .metric strong { display: block; }
-  .metric span { color: var(--muted); font-size: 13px; }
-  .metric strong { margin-top: 3px; font-size: 19px; font-weight: 620; font-variant-numeric: tabular-nums; }
+  h1 { display:flex; gap:10px; align-items:center; font-size:20px; }
+  h2 { font-size:22px; }
+  .card, section:not(#usage), dialog {
+    background:var(--paper); color:var(--ink); padding:clamp(14px,2vw,18px);
+    border:1px solid var(--line); border-radius:16px; box-shadow:0 3px 8px #14256810;
+  }
+  .card { margin-top:12px; }
+  .metrics { display:grid; grid-template-columns:1.3fr 1fr 1fr; gap:12px; }
+  .metrics strong { display:block; font-size:clamp(22px,3vw,28px); letter-spacing:-.04em; font-variant-numeric:tabular-nums; }
+  .metrics span, small { color:var(--muted); font-size:13px; }
+  .metrics small { font-weight:500; letter-spacing:0; }
+  .dot::before { content:""; display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; background:var(--accent); }
+  .dot.alt::before { background:var(--alt); }
+  .track { background:var(--soft); height:8px; border-radius:6px; display:flex; overflow:hidden; margin:8px 0; }
+  #google-share { background:var(--accent); }
+  #parallel-share { background:var(--alt); }
+  .device, .recent-row { display:flex; align-items:center; gap:12px; padding:10px 0; margin-top:0; border-top:1px solid var(--line); }
+  #nodes:not(:empty) { margin-top:10px; }
+  #updates { margin-top:6px; font-size:13px; }
+  .device:last-child,.recent-row:last-child { padding-bottom:0; }
+  .device svg { color:var(--muted); }
+  .device div,.recent-row span { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .device small { display:block; }
+  .pill { padding:4px 10px; font-size:12px; font-weight:600; border-radius:20px; background:var(--soft); color:var(--muted); }
+  .ready,.state { color:var(--accent); }
+  .rest { color:var(--warn); }
+  .danger,.fail { color:var(--danger); }
+  dialog { width:min(430px,92%); }
+  dialog::backdrop { background:#080F2880; }
+  dialog p, ol { margin:16px 0; }
+  li + li { margin-top:8px; }
+  .filters { margin:16px 0; }
+  .filters input { flex:1 1 180px; }
+  .recent-row { margin:0; font-size:14px; }
+  .recent-row span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #recent { margin-top:8px; }
+  .card h3 { margin:0; font-size:16px; letter-spacing:-.02em; }
+  #connect:has(#auth:not([hidden])) { max-width:430px; margin:10vh auto; }
+  #auth:not([hidden]) ~ :is(dl,h2) { display:none; }
+  #auth { flex-direction:column; align-items:stretch; }
+  #auth input { width:100%; }
+  #auth input, #auth button { min-height:44px; }
+  #auth-status:empty { display:none; }
+  #setup a,.card a { color:var(--accent); font-weight:600; }
+  #setup code { overflow-wrap:anywhere; }
+  #requests td { vertical-align:middle; }
   h3 { margin: 22px 0 4px; font-size: 15px; font-weight: 600; }
   code, pre, .mono { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; }
-  pre { max-height: 28rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; padding: 12px; background: var(--soft); border-radius: 5px; }
+  pre { max-height: 28rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; padding: 12px; background: var(--soft); border-radius: 9px; }
   .fail { font-weight: 650; }
   .time, .state, .duration { white-space: nowrap; }
   .target { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -56,8 +99,7 @@
   .detail strong { font-size: 13px; }
   #requests .link { padding: 0 3px; min-height: 24px; }
   .footer { margin-top: 12px; }
-  #auth { margin-bottom: 20px; }
-  #auth input { width: min(100%,22rem); }
+
   dl { margin: 12px 0; }
   .connection-row { padding: 10px 0; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: 6rem minmax(0,1fr) auto; align-items: baseline; gap: 10px; }
   dt { color: var(--muted); } dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
@@ -71,35 +113,84 @@
     th { white-space: normal; } .duration { display: none; }
     .connection-row { grid-template-columns: 4rem minmax(0,1fr) auto; gap: 6px; }
     .actions, .controls { gap: 6px; }
-    .metrics { gap: 12px; }
+    .metrics { grid-template-columns:1fr 1fr; }
+    .metrics div:first-child { grid-column:1/-1; }
+    .device { flex-wrap:wrap; gap:8px; }
+    .device div { flex-basis:75%; }
+    .device button { margin-left:auto; }
+    .recent-row small, #requests th:first-child, #requests .time { display:none; }
+    #requests { font-size:12px; }
+    #requests th, #requests td { padding-right:4px; }
+    .connection-row { grid-template-columns:1fr auto; }
+    .connection-row dt { grid-column:1/-1; }
   }
 </style>
 </head>
 <body>
 <main>
-  <header><h1>MCP Web</h1><button id="forget" class="link" hidden>Sign out</button></header>
+  <header><h1><img src="/icon.svg" width="38" height="38" alt="">MCP Web</h1><button id="forget" class="link" hidden>Sign out</button></header>
   <nav aria-label="Dashboard" hidden>
-    <a href="#usage">Usage</a><a href="#history">Requests</a><a href="#tools">Tools</a><a href="#connect">Connect</a>
+    <a href="#usage">Overview</a><a href="#history">Requests</a><a href="#tools">Tools</a><a href="#connect">Connect</a>
   </nav>
 
   <section id="usage" aria-labelledby="usage-heading" hidden>
     <div class="bar">
-      <h2 id="usage-heading">Usage</h2>
+      <h2 id="usage-heading">Overview</h2>
       <div class="actions"><select id="period" aria-label="Usage period"><option value="month">This month</option><option value="all">All time</option></select><button id="usage-refresh">Refresh</button></div>
     </div>
-    <div class="metrics">
-      <div class="metric"><span>Answered by Google AI Mode</span><strong id="google-count">—</strong></div>
-      <div class="metric"><span>Answered by Parallel</span><strong id="parallel-count">—</strong></div>
-      <div class="metric"><span>Browsers online</span><strong id="online-count">—</strong></div>
+    <div class="card">
+      <div class="metrics">
+        <div><span>Searches answered</span><strong id="total">—</strong></div>
+        <div><span class="dot">Google AI Mode</span><strong id="google-count">—</strong></div>
+        <div><span class="dot alt">Parallel</span><strong id="parallel-count">—</strong></div>
+      </div>
+      <div class="track" aria-hidden="true"><div id="google-share"></div><div id="parallel-share"></div></div>
+      <p class="note" id="routing"></p>
     </div>
-    <h3>Browsers</h3>
-    <table id="nodes" hidden><thead><tr><th>Name</th><th>Status</th><th>Extension</th><th>Last seen</th></tr></thead><tbody id="node-rows"></tbody></table>
-    <p class="note">To add one, load the extension in Chrome, open this dashboard in that browser, then click the extension’s icon and choose “Connect this browser”.</p>
+    <div class="card">
+      <div class="bar"><h3>Browsers <span id="online-count" class="pill"></span></h3>
+        <button class="primary" id="add">Add browser</button></div>
+      <div id="nodes"></div>
+      <p id="empty" class="note" hidden>No browsers yet. Add one to use Google AI Mode.</p>
+      <button id="updates" class="link">Manual update instructions</button>
+    </div>
+    <div class="card">
+      <div class="bar"><h3>Recent requests</h3><a href="#history">View all →</a></div>
+      <div id="recent"></div>
+    </div>
+    <dialog id="setup" aria-labelledby="setup-title">
+      <h2 id="setup-title">Browser extension</h2>
+      <ol>
+        <li><a href="https://github.com/bgwastu/mcp-web/releases/latest/download/mcp-web-extension.zip">Download the latest ZIP</a> and extract it into a permanent folder.</li>
+        <li>Open <code>chrome://extensions</code>, enable <b>Developer mode</b> and choose <b>Load unpacked</b>. Select the folder containing <code>manifest.json</code>.</li>
+        <li>Sign in here in that browser, click the extension icon and choose <b>Connect this browser</b>.</li>
+      </ol>
+      <b>Updating an existing browser?</b>
+      <p>Replace the files in the same folder and click <b>Reload</b> on its extension card. The former macOS updater used <code>~/.local/share/mcp-web/extension</code>.</p>
+      <form method="dialog"><button>Done</button></form>
+    </dialog>
+    <dialog id="removal" aria-labelledby="remove-title">
+      <h2 id="remove-title"></h2>
+      <p>This disconnects the browser and blocks automatic reconnection. Pair it again with the latest extension to resume. The shared token stays valid.</p>
+      <p id="remove-error" class="danger" role="alert"></p>
+      <div class="actions"><button id="cancel">Cancel</button><button class="danger" id="confirm">Remove browser</button></div>
+    </dialog>
+    <template id="device">
+      <div class="device">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>
+        <div><b></b><small></small></div><span></span><button class="danger">Remove</button>
+      </div>
+    </template>
     <p class="note" id="usage-note" role="status"></p>
   </section>
 
   <section id="history" aria-labelledby="history-heading" hidden>
     <div class="bar"><h2 id="history-heading">Requests</h2><div class="actions">Last 7 days <button id="refresh">Refresh</button></div></div>
+    <div class="controls filters">
+      <input id="filter" type="search" aria-label="Filter loaded requests" placeholder="Filter loaded requests">
+      <select id="kind" aria-label="Filter by tool"><option value="">All tools</option><option value="search">Search</option><option value="fetch">Fetch</option></select>
+      <select id="outcome" aria-label="Filter by result"><option value="">All results</option><option>Passed</option><option>Failed</option></select>
+    </div>
     <p id="history-status" class="note" role="status"></p>
     <table id="requests" hidden>
       <thead><tr><th>Time</th><th>Tool</th><th>Input</th><th>Result</th><th class="duration">Duration</th><th aria-label="Details"></th></tr></thead><tbody id="entries"></tbody>
@@ -118,7 +209,7 @@
 
   <section id="connect" aria-labelledby="connect-heading">
     <form id="auth" class="controls">
-      <label for="token">Bearer token</label><input id="token" type="password" autocomplete="off" spellcheck="false" required><button id="save" class="primary">Sign in</button>
+      <h2>Sign in to MCP Web</h2><label for="token">Bearer token</label><input id="token" type="password" autocomplete="off" spellcheck="false" required><button id="save" class="primary">Sign in</button>
     </form>
     <p id="auth-status" class="note" role="status"></p>
     <h2 id="connect-heading">Connection</h2>
@@ -194,8 +285,13 @@
     $("auth").hidden = false;
     $("auth-status").textContent = message;
     $("google-count").textContent = $("parallel-count").textContent = $("online-count").textContent = "—";
-    $("node-rows").replaceChildren();
-    $("nodes").hidden = true;
+    for (const id of ["nodes", "recent", "total", "routing"]) $(id).replaceChildren();
+    for (const id of ["filter", "kind", "outcome"]) $(id).value = "";
+    $("removal").close();
+    $("confirm").onclick = null;
+    $("setup").close();
+    $("input").value = "";
+    for (const id of ["google-share", "parallel-share"]) $(id).style.width = "0";
     $("usage-note").textContent = "";
     $("forget").hidden = $("result").hidden = true;
     showPanel();
@@ -245,7 +341,43 @@
     if (event.key === tokenKey || event.key === null) unlock(event.newValue || "");
   });
 
+  function filterHistory() {
+    const query = $("filter").value.toLowerCase().trim();
+    let matches = 0;
+    for (const row of $("entries").rows) {
+      if (row.classList.contains("detail")) {
+        row.hidden = row.previousElementSibling.hidden;
+        continue;
+      }
+      const [, kind, target, outcome] = row.cells;
+      row.hidden = !target.textContent.toLowerCase().includes(query)
+        || ($("kind").value && kind.textContent !== $("kind").value)
+        || ($("outcome").value && outcome.textContent !== $("outcome").value);
+      if (!row.hidden) matches++;
+    }
+    $("history-status").textContent = matches ? "" : $("entries").rows.length ? "No matches in loaded requests." : "No requests.";
+  }
+  for (const id of ["filter", "kind", "outcome"]) $(id).oninput = filterHistory;
+
   function renderHistory(page, append = false) {
+    if (!append) {
+      $("recent").replaceChildren();
+      if (!page.rows.length) $("recent").textContent = "Run a tool to see requests here.";
+      for (const entry of page.rows.slice(0, 3)) {
+        const item = document.createElement("div");
+        item.className = "recent-row";
+        for (const [tag, value] of [["b",entry.tool],["span",entry.target],["small",date.format(entry.time)],["small",duration(entry.ms)]]) {
+          const el = document.createElement(tag);
+          el.textContent = value;
+          item.append(el);
+        }
+        const state = document.createElement("b");
+        state.className = entry.failed ? "fail" : "state";
+        state.textContent = entry.failed ? "Failed" : "Passed";
+        item.append(state);
+        $("recent").append(item);
+      }
+    }
     if (!append) $("entries").replaceChildren();
     for (const entry of page.rows) {
       const row = $("entries").insertRow();
@@ -271,7 +403,7 @@
     nextPage = page.next;
     $("more").hidden = nextPage === null;
     $("clear").hidden = $("requests").hidden = !$("entries").rows.length;
-    $("history-status").textContent = $("requests").hidden ? "No requests." : "";
+    filterHistory();
   }
 
   async function viewEntry(row, button, id) {
@@ -294,6 +426,19 @@
       const entry = await (await request("/history?id=" + id, token, { signal })).json();
       if (!detail.isConnected) return;
       cell.replaceChildren();
+      const edit = document.createElement("button");
+      edit.textContent = "Open in Tools";
+      edit.onclick = () => {
+        const toolName = row.cells[1].textContent;
+        document.querySelector('[data-tool="' + toolName + '"]').click();
+        $("input").value = entry.parameters.url ?? entry.parameters.query ?? entry.parameters.question ?? "";
+        $("result").hidden = true;
+        $("status").textContent = "";
+        location.hash = "tools";
+        showPanel();
+        $("input").focus();
+      };
+      cell.append(edit, document.createElement("br"));
       for (const [label, text] of [["Parameters", JSON.stringify(entry.parameters, null, 2)], ["Response", responseText(entry.response)]]) {
         const heading = document.createElement("strong");
         const body = document.createElement("pre");
@@ -334,23 +479,70 @@
 
   const count = new Intl.NumberFormat();
 
-  function nodeStatus(node) {
-    if (!node.online) return "Offline";
-    return node.resting_seconds == null ? "Online" : `Resting ${Math.ceil(node.resting_seconds / 60)} min: ${node.reason}`;
+  $("add").onclick = $("updates").onclick = () => $("setup").showModal();
+  $("cancel").onclick = () => $("removal").close();
+  function confirmRemoval(node) {
+    $("remove-title").textContent = "Remove " + node.name + "?";
+    $("remove-error").textContent = "";
+    $("confirm").disabled = false;
+    $("confirm").onclick = async () => {
+      const { signal } = auth;
+      $("confirm").disabled = true;
+      try {
+        await request("/browsers/" + encodeURIComponent(node.id), token, { method: "DELETE", signal });
+        if (signal.aborted) return;
+        $("removal").close();
+        refreshUsage();
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error.status === 401) return forget(error.message);
+        $("remove-error").textContent = "Could not remove browser. " + error.message;
+        $("confirm").disabled = false;
+      }
+    };
+    $("removal").showModal();
   }
 
   function renderUsage(data) {
-    $("google-count").textContent = count.format(data.searches.google);
-    $("parallel-count").textContent = count.format(data.searches.parallel);
-    $("online-count").textContent = count.format(data.nodes.filter(node => node.online).length);
-    $("node-rows").replaceChildren();
-    for (const node of data.nodes) {
-      const row = $("node-rows").insertRow();
-      for (const value of [node.name, nodeStatus(node), node.version || "—", node.online ? "Now" : date.format(node.seen)])
-        row.insertCell().textContent = value;
+    const { google, parallel } = data.searches;
+    const total = google + parallel;
+    $("total").textContent = count.format(total);
+    for (const [provider, n] of Object.entries({google, parallel})) {
+      const share = total ? 100 * n / total : 0;
+      $(provider + "-share").style.width = share + "%";
+      const percent = document.createElement("small");
+      percent.textContent = total ? " " + Math.round(share) + "%" : "";
+      $(provider + "-count").replaceChildren(count.format(n), percent);
     }
-    $("nodes").hidden = !data.nodes.length;
-    $("usage-note").textContent = data.parallel_configured ? "" : "No Parallel API key is set, so search fails when no browser is available.";
+    const online = data.nodes.filter(n => n.online);
+    const ready = online.some(n => n.resting_seconds == null);
+    $("online-count").textContent = online.length + " online";
+    $("routing").textContent = ready
+      ? "Google AI Mode is available." + (data.parallel_configured ? " Parallel is on standby." : " No fallback configured.")
+      : data.parallel_configured ? "Parallel is handling searches while no browser is available." : "Search unavailable. Connect a browser or configure Parallel.";
+    $("empty").hidden = data.nodes.length > 0;
+    const existing = new Map([...$("nodes").children].map(el => [el.dataset.id, el]));
+    for (const node of data.nodes) {
+      const el = existing.get(node.id) || $("device").content.firstElementChild.cloneNode(true);
+      existing.delete(node.id);
+      el.dataset.id = node.id;
+      el.querySelector("b").textContent = node.name;
+      const info = [node.version ? "v" + node.version : "Unknown version"];
+      const resting = node.resting_seconds != null;
+      if (!node.online) info.push("Last seen " + date.format(node.seen));
+      else if (resting) info.push(node.reason, "Retry at " + new Date(Date.now() + node.resting_seconds * 1000).toLocaleTimeString());
+      else info.push(node.active ? node.active + " in progress" : "Ready for searches");
+      el.querySelector("small").textContent = info.join(" · ");
+      const badge = el.querySelector("span");
+      badge.className = "pill " + (!node.online ? "" : resting ? "rest" : "ready");
+      badge.textContent = !node.online ? "Offline" : resting ? "Cooling down · " + Math.ceil(node.resting_seconds / 60) + " min" : "Online";
+      const remove = el.querySelector("button");
+      remove.setAttribute("aria-label", "Remove " + node.name);
+      remove.onclick = () => confirmRemoval(node);
+      if (!el.isConnected) $("nodes").append(el);
+    }
+    for (const el of existing.values()) el.remove();
+    $("usage-note").textContent = "";
   }
 
   let usageRevision = 0;
@@ -363,13 +555,18 @@
       if (current()) renderUsage(data);
     } catch (error) {
       if (!current()) return;
+      $("routing").textContent = "Showing last known browser status.";
       if (error.status === 401) forget(error.message);
       else $("usage-note").textContent = "Usage unavailable. " + error.message;
     }
   }
   $("period").onchange = $("usage-refresh").onclick = refreshUsage;
   // Browsers come and go, so keep the list current while it is on screen.
-  setInterval(() => { if (token && !$("usage").hidden && !document.hidden) refreshUsage(); }, 5000);
+  setInterval(() => {
+    if (!token || $("usage").hidden || document.hidden) return;
+    refreshUsage();
+    refreshHistory(null);
+  }, 10000);
 
   for (const button of document.querySelectorAll("[data-tool]")) {
     button.onclick = () => {

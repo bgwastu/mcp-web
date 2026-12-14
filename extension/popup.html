@@ -1,17 +1,35 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>MCP Web node</title>
+<title>MCP Web</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { width: 17rem; margin: 14px; font: 14px/1.5 system-ui, sans-serif; }
-  p { margin: 0 0 10px; overflow-wrap: anywhere; }
-  label { display: block; margin-bottom: 10px; }
-  input { box-sizing: border-box; width: 100%; font: inherit; padding: 4px 8px; }
-  button { font: inherit; padding: 4px 10px; margin-right: 6px; cursor: pointer; }
+  :root { color-scheme: light dark; --accent: light-dark(#304FFE,#B8C4FF); }
+  body { width: 300px; padding: 18px; margin: 0; font: 14px/1.5 system-ui, sans-serif; }
+  header, footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  strong { font-size: 18px; letter-spacing: -.04em; }
+  small, label { opacity: .8; }
+  p { margin: 12px 0; overflow-wrap: anywhere; }
+  p:empty { display: none; }
+  #status { padding: 12px; border-radius: 10px; background: light-dark(#EDF0FF,#252E4B); }
+  #status[data-state="connected"], a { color: var(--accent); }
+  #error { color: light-dark(#b53144,#ff90a1); }
+  input, button { box-sizing: border-box; border: 1px solid #8886; border-radius: 8px; font: inherit; padding: 8px 10px; }
+  input { width: 100%; margin: 5px 0 12px; }
+  button { cursor: pointer; background: transparent; }
+  #connect { flex: 1; background: var(--accent); color: light-dark(white,#0F1324); }
+  footer { margin-top: 16px; font-size: 13px; }
 </style>
+<header><img src="icons/64.png" width="32" height="32" alt=""><strong style="flex:1">MCP Web</strong><small id="version"></small></header>
 <p id="status" role="status">Checking…</p>
 <p id="hint"></p>
-<label>Name of this browser<input id="name" maxlength="60" value="Laptop"></label>
-<button id="connect">Connect this browser</button>
-<button id="disconnect" hidden>Disconnect</button>
+<label for="name">Browser name</label>
+<input id="name" maxlength="60" value="Laptop">
+<p id="error" role="alert"></p>
+<header>
+  <button id="connect">Connect this browser</button>
+  <button id="disconnect" hidden>Disconnect</button>
+</header>
+<footer>
+  <a id="dashboard" target="_blank" rel="noopener" hidden>Open dashboard</a>
+  <a href="https://github.com/bgwastu/mcp-web/releases/latest" target="_blank" rel="noopener">Latest release ↗</a>
+</footer>
 <script src="popup.js"></script>

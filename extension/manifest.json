@@ -1,13 +1,28 @@
 {
   "manifest_version": 3,
-  "name": "MCP Web node",
+  "name": "MCP Web",
   "version": "1.0.0",
   "description": "Answers MCP Web searches with Google AI Mode in this browser.",
   "minimum_chrome_version": "116",
   "permissions": ["activeTab", "alarms", "declarativeNetRequestWithHostAccess", "offscreen", "scripting", "storage"],
   "host_permissions": ["https://www.google.com/*"],
   "background": { "service_worker": "background.js" },
-  "action": { "default_popup": "popup.html", "default_title": "MCP Web node" },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "MCP Web",
+    "default_icon": {
+      "16": "icons/16.png",
+      "24": "icons/24.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png"
+    }
+  },
   "content_scripts": [
     {
       "matches": ["https://www.google.com/search*", "https://www.google.com/sorry/*"],

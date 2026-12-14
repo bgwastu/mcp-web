@@ -1,4 +1,4 @@
-# MCP Web
+# <img src="extension/icons/mcp-web.svg" width="36" align="center" alt=""> MCP Web
 
 A small Rust MCP server for web search and reading public pages. Search is answered by Google AI Mode in your own browser, with [Parallel Search](https://docs.parallel.ai) as the fallback.
 
@@ -24,20 +24,15 @@ Any number of browsers can connect to the server with the extension in [`extensi
 
 The extension connects out to the server over a WebSocket, so the browser needs no open port.
 
-> Google's terms do not allow automated access to Search. Running this uses your Google session and may get CAPTCHAs or limits on it. Decide whether you accept that.
+### Install or update manually
 
-### Install on macOS
+1. [Download the latest extension ZIP](https://github.com/bgwastu/mcp-web/releases/latest/download/mcp-web-extension.zip) and unzip it into a permanent folder.
+2. In Chrome open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select the folder containing `manifest.json`.
+3. Sign in to the dashboard in that browser. Click the extension icon and choose **Connect this browser**.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/bgwastu/mcp-web/main/updater/install.sh | bash
-```
+To update, replace the contents of the same folder with the new release, then click **Reload** on the extension card. On Macs that used the former updater, keep using `~/.local/share/mcp-web/extension`. No scheduled downloads are needed.
 
-This downloads the latest [release](https://github.com/bgwastu/mcp-web/releases) and checks for a new one every 15 minutes. Then:
-
-1. Open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and pick `~/.local/share/mcp-web/extension`.
-2. Open your dashboard, sign in with the token, click the extension's icon and choose **Connect this browser**.
-
-It reconnects on its own after that, and reloads itself when a new version is downloaded. Because updates install unattended, protect the GitHub account that publishes them with two-factor authentication. On other systems, unpack the release zip and load that folder.
+**Remove** disconnects a browser and blocks its saved ID from reconnecting, even after a server restart. To pair again, use **Connect this browser** with an updated extension after it shows the rejection. Removal does not revoke the shared token. Rotate it if a device is lost.
 
 ## Run
 

@@ -131,18 +131,6 @@ function finish(job, { markdown = "", citations = [], error = null }) {
   close(job);
 }
 
-// A new release is unpacked over this folder by the updater; load it once idle.
-async function reloadIfUpdated() {
-  if (jobs.size) return;
-  try {
-    const file = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
-    const { version } = await file.json();
-    if (version !== chrome.runtime.getManifest().version) chrome.runtime.reload();
-  } catch {
-    // The folder is being replaced; try again at the next alarm.
-  }
-}
-
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || message?.target === "offscreen") return;
   if (message.type === "ANSWER") {
@@ -155,18 +143,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.tab || sender.url !== chrome.runtime.getURL("popup.html")) return;
   (async () => {
     if (message.type === "CONNECT") {
-      const { id } = await settings();
+      const { id, rejected } = await settings();
       await chrome.storage.local.set({
         server: message.server,
         token: message.token,
         name: message.name,
-        id: id || crypto.randomUUID(),
+        id: rejected || !id ? crypto.randomUUID() : id,
         rejected: false,
       });
       disconnect();
       await connect();
     } else if (message.type === "DISCONNECT") {
-      await chrome.storage.local.remove(["server", "token", "rejected"]);
+      const { rejected } = await settings();
+      await chrome.storage.local.remove(rejected ? ["server", "token", "rejected", "id"] : ["server", "token", "rejected"]);
       disconnect();
     }
     const { server, name, rejected } = await settings();
@@ -176,7 +165,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.alarms.onAlarm.addListener(() => {
-  reloadIfUpdated();
   connect();
 });
 chrome.alarms.get("wake").then((alarm) => alarm || chrome.alarms.create("wake", { periodInMinutes: 0.5 }));

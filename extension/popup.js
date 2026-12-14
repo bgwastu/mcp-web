@@ -1,16 +1,23 @@
 const $ = (id) => document.getElementById(id);
-const HOW = "To connect: open your MCP Web dashboard, sign in, then click this button.";
+const HOW = "Open the MCP Web dashboard in this tab and sign in before connecting.";
+$("version").textContent = "v" + chrome.runtime.getManifest().version;
+let edited = false;
+$("name").oninput = () => edited = true;
 
 function show({ state, server, name }) {
   $("status").textContent = {
     connected: `Connected to ${server}`,
     connecting: `Connecting to ${server}…`,
-    unauthorized: "The server refused the token. Sign in to the dashboard and connect again.",
+    unauthorized: "Browser removed or token expired. Sign in to the dashboard and connect again.",
     disconnected: server ? `Cannot reach ${server}. Retrying.` : "Not connected.",
   }[state];
   $("hint").textContent = server ? "" : HOW;
+  $("status").dataset.state = state;
+  $("dashboard").hidden = !server;
+  if (server) $("dashboard").href = server;
+  $("connect").textContent = state === "connected" ? "Reconnect" : "Connect this browser";
   $("disconnect").hidden = !server;
-  if (name && document.activeElement !== $("name")) $("name").value = name;
+  if (!edited && name && document.activeElement !== $("name")) $("name").value = name;
 }
 
 // Runs inside the open dashboard tab.
@@ -20,6 +27,7 @@ function readDashboard() {
 }
 
 $("connect").onclick = async () => {
+  $("error").textContent = "";
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readDashboard });
@@ -30,7 +38,7 @@ $("connect").onclick = async () => {
     }
     show(await chrome.runtime.sendMessage({ type: "CONNECT", ...result, name: $("name").value.trim() || "Laptop" }));
   } catch (error) {
-    $("hint").textContent = error.message;
+    $("error").textContent = error.message;
   }
 };
 $("disconnect").onclick = async () => show(await chrome.runtime.sendMessage({ type: "DISCONNECT" }));

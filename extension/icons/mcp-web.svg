@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-8 -8 144 144" width="128" height="128">
+  <title>MCP Web</title>
+  <path fill="#304FFE" d="M48 11Q64 -9 80 11Q105 5 108 31Q133 39 119 64Q133 89 108 97Q105 123 80 117Q64 137 48 117Q23 123 20 97Q-5 89 9 64Q-5 39 20 31Q23 5 48 11Z"/>
+  <path transform="translate(-3 3)" fill="none" stroke="#DCE4FF" stroke-width="15" stroke-linecap="round" d="M72 73l19 19M79 56a24 24 0 1 1-24-24"/>
+  <path fill="#FFB4AB" d="M84 19Q87 33 101 36Q87 39 84 53Q81 39 67 36Q81 33 84 19Z"/>
+</svg>

@@ -230,6 +230,19 @@ async fn clear_history(State(app): State<Shared>) -> StatusCode {
 struct Usage {
     period: Option<String>,
 }
+async fn remove_browser(
+    State(app): State<Shared>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> StatusCode {
+    match app.nodes.remove(&app.db, &id).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(e) => {
+            eprintln!("remove browser: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
 async fn usage(State(app): State<Shared>, Query(q): Query<Usage>) -> Response {
     let all_time = match q.period.as_deref() {
         None | Some("month") => false,
@@ -316,6 +329,7 @@ async fn main() -> Result<()> {
         .route_service("/mcp/{*path}", mcp.clone())
         .route("/history", get(history).delete(clear_history))
         .route("/usage", get(usage))
+        .route("/browsers/{id}", axum::routing::delete(remove_browser))
         .route("/", axum::routing::post_service(mcp))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth));
     let router = Router::new()
@@ -323,6 +337,15 @@ async fn main() -> Result<()> {
         .route(
             "/",
             get(|| async { Html(include_str!("../dashboard.html")) }),
+        )
+        .route(
+            "/icon.svg",
+            get(|| async {
+                (
+                    [("content-type", "image/svg+xml")],
+                    include_str!("../extension/icons/mcp-web.svg"),
+                )
+            }),
         )
         .route("/ext", get(extension))
         .route("/health", get(health))

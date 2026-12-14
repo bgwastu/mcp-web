@@ -21,6 +21,7 @@ pub async fn open(dir: &Path) -> Result<SqlitePool> {
     sqlx::raw_sql("CREATE TABLE IF NOT EXISTS request_history(id INTEGER PRIMARY KEY AUTOINCREMENT,time INTEGER NOT NULL,tool TEXT NOT NULL,ms INTEGER NOT NULL,failed INTEGER NOT NULL,parameters TEXT NOT NULL,response TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS request_history_time ON request_history(time);
     CREATE TABLE IF NOT EXISTS result_cache(key TEXT PRIMARY KEY,value TEXT NOT NULL,expires INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS removed_nodes(id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,name TEXT NOT NULL,version TEXT NOT NULL,seen INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS search_counts(day TEXT NOT NULL,source TEXT NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(day,source));").execute(&db).await?;
     let pool = db.clone();
@@ -88,9 +89,23 @@ pub async fn history(db: &SqlitePool, id: Option<i64>, before: Option<i64>) -> R
     let page:Vec<_>=rows.iter().take(50).map(|r|json!({"id":r.get::<i64,_>("id"),"time":r.get::<i64,_>("time"),"tool":r.get::<String,_>("tool"),"ms":r.get::<i64,_>("ms"),"failed":r.get::<i64,_>("failed"),"target":r.get::<String,_>("target")})).collect();
     Ok(json!({"rows":page,"next":if rows.len()>50 {Some(rows[49].get::<i64,_>("id"))}else{None}}))
 }
-pub async fn saw_node(db: &SqlitePool, id: &str, name: &str, version: &str) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO nodes(id,name,version,seen) VALUES(?,?,?,?)
+pub async fn remove_node(db: &SqlitePool, id: &str) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("INSERT OR IGNORE INTO removed_nodes SELECT id FROM nodes WHERE id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM nodes WHERE id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn saw_node(db: &SqlitePool, id: &str, name: &str, version: &str) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO nodes(id,name,version,seen) SELECT ?1,?2,?3,?4 WHERE NOT EXISTS (SELECT 1 FROM removed_nodes WHERE id=?1)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name,version=excluded.version,seen=excluded.seen",
     )
     .bind(id)
@@ -99,7 +114,7 @@ pub async fn saw_node(db: &SqlitePool, id: &str, name: &str, version: &str) -> R
     .bind(Utc::now().timestamp_millis())
     .execute(db)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 pub async fn count_search(db: &SqlitePool, source: &str) -> Result<()> {
     sqlx::query(
