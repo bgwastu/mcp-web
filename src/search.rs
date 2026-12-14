@@ -286,15 +286,17 @@ impl Nodes {
         })
     }
 
-    /// Hand the query to an idle node that has not been tried yet.
-    fn assign(&self, query: &str, tried: &[String]) -> Option<Job<'_>> {
+    /// Hand the command to an idle node that has not been tried yet. A resting
+    /// node is one Google turned away, so it still takes other work.
+    fn assign(&self, mut command: Value, tried: &[String]) -> Option<Job<'_>> {
+        let google = command["type"] == "search";
         let mut state = self.state();
         let now = Instant::now();
         state.resting.retain(|_, (until, _)| *until > now);
         let id = state
             .online
             .iter()
-            .filter(|(id, _)| !tried.contains(id) && !state.resting.contains_key(*id))
+            .filter(|(id, _)| !(tried.contains(id) || google && state.resting.contains_key(*id)))
             .min_by_key(|(_, n)| (n.jobs.len(), u64::MAX - n.connection))
             .map(|(id, _)| id.clone())?;
         state.counter += 1;
@@ -302,9 +304,8 @@ impl Nodes {
         let node = state.online.get_mut(&id)?;
         let (sender, events) = mpsc::unbounded_channel();
         node.jobs.insert(job, sender);
-        let _ = node.outbox.send(
-            json!({"type":"search","job":job,"query":format!("{query}{ANSWER_STYLE}")}).to_string(),
-        );
+        command["job"] = job.into();
+        let _ = node.outbox.send(command.to_string());
         Some(Job {
             nodes: self,
             name: node.name.clone(),
@@ -315,11 +316,26 @@ impl Nodes {
     }
 
     pub async fn search(&self, query: &str) -> Result<Answer> {
+        let command = json!({"type":"search","query":format!("{query}{ANSWER_STYLE}")});
+        let (name, markdown, citations) = self.run(command).await?;
+        Ok(Answer {
+            text: google_answer(&name, &markdown, &citations),
+        })
+    }
+
+    /// A Reddit thread, or one reply in it, as a connected browser shows it.
+    pub async fn reddit(&self, post: &str, comment: Option<&str>) -> Result<String> {
+        let command = json!({"type":"reddit","post":post,"comment":comment});
+        Ok(self.run(command).await?.1)
+    }
+
+    /// Try nodes until one returns text, with its name and the links it cited.
+    async fn run(&self, command: Value) -> Result<(String, String, Vec<String>)> {
         let end = Instant::now() + NODES;
         let mut tried = Vec::new();
         let mut failure = anyhow!("no browser is connected");
         while Instant::now() + ACK < end {
-            let Some(mut job) = self.assign(query, &tried) else {
+            let Some(mut job) = self.assign(command.clone(), &tried) else {
                 if tried.is_empty() && !self.state().online.is_empty() {
                     failure = anyhow!("every connected browser is resting");
                 }
@@ -327,14 +343,14 @@ impl Nodes {
             };
             tried.push(job.node.clone());
             match self.wait(&mut job, end).await {
-                Ok(answer) => return Ok(answer),
+                Ok((markdown, citations)) => return Ok((job.name.clone(), markdown, citations)),
                 Err(e) => failure = e.context(job.name.clone()),
             }
         }
         Err(failure)
     }
 
-    async fn wait(&self, job: &mut Job<'_>, end: Instant) -> Result<Answer> {
+    async fn wait(&self, job: &mut Job<'_>, end: Instant) -> Result<(String, Vec<String>)> {
         let start = Instant::now();
         match timeout(ACK, job.events.recv()).await {
             Ok(Some(Event::Ack)) => {}
@@ -353,7 +369,7 @@ impl Nodes {
         }
     }
 
-    fn finish(&self, job: &Job<'_>, done: Event) -> Result<Answer> {
+    fn finish(&self, job: &Job<'_>, done: Event) -> Result<(String, Vec<String>)> {
         let Event::Done {
             markdown,
             citations,
@@ -384,9 +400,7 @@ impl Nodes {
             !without_page_chrome(&markdown, &[]).is_empty(),
             "empty answer"
         );
-        Ok(Answer {
-            text: google_answer(&job.name, &markdown, &citations),
-        })
+        Ok((markdown, citations))
     }
 }
 
@@ -561,8 +575,10 @@ mod tests {
 
     async fn job(inbox: &mut mpsc::UnboundedReceiver<String>) -> u64 {
         let message: Value = serde_json::from_str(&inbox.recv().await.unwrap()).unwrap();
-        assert_eq!(message["type"], "search");
-        assert!(message["query"].as_str().unwrap().ends_with(ANSWER_STYLE));
+        assert!(
+            message["query"].is_null()
+                || message["query"].as_str().unwrap().ends_with(ANSWER_STYLE)
+        );
         message["job"].as_u64().unwrap()
     }
 
@@ -574,12 +590,12 @@ mod tests {
         let nodes = Nodes::default();
         assert!(db::saw_node(&db, "a", "Laptop", "1").await.unwrap());
         let mut inbox = join(&nodes, "a");
-        let mut pending = nodes.assign("test", &[]).unwrap();
+        let mut pending = nodes.assign(json!({"type":"search"}), &[]).unwrap();
         job(&mut inbox).await;
         nodes.remove(&db, "a").await.unwrap();
         assert!(inbox.recv().await.is_none());
         assert!(pending.events.recv().await.is_none());
-        assert!(nodes.assign("test", &[]).is_none());
+        assert!(nodes.assign(json!({"type":"search"}), &[]).is_none());
         assert!(!db::saw_node(&db, "a", "Laptop", "1").await.unwrap());
         assert!(db::saw_node(&db, "b", "Laptop", "2").await.unwrap());
         assert_eq!(
@@ -608,6 +624,24 @@ mod tests {
                 "Source: Google AI Mode, via laptop\n\nHello\n\nSources\n[1] https://example.com/a\n\n{READ_SOURCES}\n"
             )
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resting_node_still_reads_reddit() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        nodes.state().resting.insert(
+            "laptop".to_owned(),
+            (Instant::now() + CAPTCHA_REST, "CAPTCHA".to_owned()),
+        );
+        let (thread, ()) = tokio::join!(nodes.reddit("abc", None), async {
+            let message: Value = serde_json::from_str(&laptop.recv().await.unwrap()).unwrap();
+            assert_eq!(message["type"], "reddit");
+            assert_eq!(message["post"], "abc");
+            let id = message["job"].as_u64().unwrap();
+            nodes.deliver("laptop", result(id, "# Title", None));
+        });
+        assert_eq!(thread.unwrap(), "# Title");
     }
 
     #[test]
@@ -656,7 +690,11 @@ mod tests {
 
         // Reconnecting does not end the rest.
         let _again = join(&nodes, "laptop");
-        assert!(nodes.assign("q", &["desktop".to_owned()]).is_none());
+        assert!(
+            nodes
+                .assign(json!({"type":"search"}), &["desktop".to_owned()])
+                .is_none()
+        );
     }
 
     #[test]

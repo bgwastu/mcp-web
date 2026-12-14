@@ -1,4 +1,5 @@
-// Holds the connection to the MCP Web server and runs its searches in hidden frames.
+// Holds the connection to the MCP Web server and runs its searches and
+// Reddit reads in hidden frames.
 const PING = 20_000; // also keeps the service worker alive (Chrome 116+)
 const JOB_LIMIT = 19_000;
 
@@ -40,7 +41,15 @@ async function connect() {
       state = "connected";
       delay = 1000;
     } else if (message.type === "search") {
-      search(message.job, message.query);
+      const query = new URLSearchParams({ q: message.query, udm: "50", hl: "en" });
+      open(message.job, `https://www.google.com/search?${query}#_oq=${message.job}`);
+    } else if (message.type === "reddit") {
+      // Only ids are accepted, so the server cannot send this browser anywhere else.
+      const ids = [message.post, message.comment].filter(Boolean);
+      if (ids.every((id) => /^[a-z0-9]+$/i.test(id))) {
+        const path = message.comment ? `${message.post}/_/${message.comment}` : message.post;
+        open(message.job, `https://www.reddit.com/comments/${path}/`);
+      }
     } else if (message.type === "cancel") {
       close(message.job);
     }
@@ -77,19 +86,33 @@ function prepare() {
   preparing ??= (async () => {
     // Google refuses to be framed. Lift that only for frames outside any tab, which
     // are the ones in this extension's offscreen page.
+    const unframe = [
+      { header: "x-frame-options", operation: "remove" },
+      { header: "content-security-policy", operation: "remove" },
+    ];
     await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [1],
+      removeRuleIds: [1, 2],
       addRules: [{
         id: 1,
         action: {
           type: "modifyHeaders",
-          responseHeaders: [
-            { header: "x-frame-options", operation: "remove" },
-            { header: "content-security-policy", operation: "remove" },
-          ],
+          responseHeaders: unframe,
         },
         condition: {
           requestDomains: ["www.google.com"],
+          resourceTypes: ["sub_frame"],
+          tabIds: [chrome.tabs.TAB_ID_NONE],
+        },
+      }, {
+        // Reddit threads are public, so the page is asked for without cookies.
+        id: 2,
+        action: {
+          type: "modifyHeaders",
+          requestHeaders: [{ header: "cookie", operation: "remove" }],
+          responseHeaders: unframe,
+        },
+        condition: {
+          requestDomains: ["www.reddit.com"],
           resourceTypes: ["sub_frame"],
           tabIds: [chrome.tabs.TAB_ID_NONE],
         },
@@ -99,20 +122,19 @@ function prepare() {
       await chrome.offscreen.createDocument({
         url: "offscreen.html",
         reasons: ["DOM_SCRAPING"],
-        justification: "Read search answers without opening a tab.",
+        justification: "Read search answers and Reddit threads without opening a tab.",
       });
     }
   })().finally(() => (preparing = null));
   return preparing;
 }
 
-async function search(job, query) {
+async function open(job, url) {
   send({ type: "ack", job });
   jobs.set(job, setTimeout(() => finish(job, { error: "no_answer" }), JOB_LIMIT));
   try {
     await prepare();
     if (!jobs.has(job)) return;
-    const url = `https://www.google.com/search?${new URLSearchParams({ q: query, udm: "50", hl: "en" })}#_oq=${job}`;
     await chrome.runtime.sendMessage({ target: "offscreen", type: "OPEN_FRAME", key: String(job), url });
   } catch (error) {
     finish(job, { error: `browser: ${error.message}` });

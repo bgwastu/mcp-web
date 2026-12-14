@@ -2,10 +2,10 @@
   "manifest_version": 3,
   "name": "MCP Web",
   "version": "1.0.0",
-  "description": "Answers MCP Web searches with Google AI Mode in this browser.",
+  "description": "Answers MCP Web searches with Google AI Mode and reads Reddit threads in this browser.",
   "minimum_chrome_version": "116",
   "permissions": ["activeTab", "alarms", "declarativeNetRequestWithHostAccess", "offscreen", "scripting", "storage"],
-  "host_permissions": ["https://www.google.com/*"],
+  "host_permissions": ["https://www.google.com/*", "https://www.reddit.com/*"],
   "background": { "service_worker": "background.js" },
   "icons": {
     "16": "icons/16.png",
@@ -29,6 +29,12 @@
     {
       "matches": ["https://www.google.com/search*", "https://www.google.com/sorry/*"],
       "js": ["lib/turndown.js", "content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": ["https://www.reddit.com/*"],
+      "js": ["lib/turndown.js", "reddit.js"],
       "run_at": "document_idle",
       "all_frames": true
     }

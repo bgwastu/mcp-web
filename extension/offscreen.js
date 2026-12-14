@@ -1,4 +1,4 @@
-// One hidden iframe per search, so no tab or window is shown.
+// One hidden iframe per job, so no tab or window is shown.
 const frames = new Map();
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -9,6 +9,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const frame = document.createElement("iframe");
     frame.style.width = "1280px";
     frame.style.height = "2000px";
+    frame.name = `mcp-${message.key}`;
     frame.src = message.url;
     document.body.append(frame);
     frames.set(message.key, frame);

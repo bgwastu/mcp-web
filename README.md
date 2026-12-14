@@ -24,6 +24,8 @@ Any number of browsers can connect to the server with the extension in [`extensi
 
 The extension connects out to the server over a WebSocket, so the browser needs no open port.
 
+`fetch` reads Reddit threads from the [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive. When that fails, a connected browser loads the thread in a hidden frame, without your Reddit cookies, and returns the comments the page shows, which can be fewer than the whole thread.
+
 ### Install or update manually
 
 1. [Download the latest extension ZIP](https://github.com/bgwastu/mcp-web/releases/latest/download/mcp-web-extension.zip) and unzip it into a permanent folder.

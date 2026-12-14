@@ -127,6 +127,24 @@ enum Target<'a> {
     Share,
     Other,
 }
+/// The post and linked reply a URL names, when it is a Reddit thread.
+pub fn reddit_post(u: &Url) -> Option<(String, Option<String>)> {
+    let host = u.host_str()?;
+    if !(host == "redd.it" || host == "reddit.com" || host.ends_with(".reddit.com")) {
+        return None;
+    }
+    let path: Vec<_> = u.path_segments()?.filter(|s| !s.is_empty()).collect();
+    // Ids go into a URL the browser opens.
+    let id = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric())
+            .then(|| s.to_owned())
+    };
+    match target(host, &path) {
+        Target::Post { id: post, reply } => Some((id(post)?, reply.and_then(id))),
+        _ => None,
+    }
+}
 fn target<'a>(host: &str, path: &[&'a str]) -> Target<'a> {
     let in_subreddit = path.first() == Some(&"r") && path.len() >= 2;
     let rest = if in_subreddit { &path[2..] } else { path };

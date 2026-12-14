@@ -15,6 +15,7 @@ use axum::{
 };
 use cache::Results;
 use reader::Reader;
+use reqwest::Url;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{
     ServerHandler,
@@ -44,6 +45,8 @@ const PAGE_TTL: Duration = Duration::from_secs(30 * 60);
 const FETCH_DEADLINE: Duration = Duration::from_secs(55);
 // Reading stops a little earlier so its own error is reported instead of the generic timeout.
 const FETCH_WORK: Duration = Duration::from_secs(52);
+// Leaves a browser enough of the minute to read a Reddit thread instead.
+const ARCHIVE_WAIT: Duration = Duration::from_secs(26);
 // A search that hangs would otherwise be abandoned by the client with no reason recorded.
 const SEARCH_DEADLINE: Duration = Duration::from_secs(55);
 
@@ -79,6 +82,25 @@ impl App {
             eprintln!("search count: {e}");
         }
         Ok(text)
+    }
+}
+impl App {
+    /// A Reddit thread the archive cannot give in time is read in a browser.
+    async fn read_page(&self, url: Url, deadline: Instant) -> Result<String> {
+        let Some((post, reply)) = sources::reddit_post(&url) else {
+            return self.reader.read(url, deadline).await;
+        };
+        let archive = tokio::time::timeout(ARCHIVE_WAIT, self.reader.read(url, deadline))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("The Reddit archive took too long")));
+        match archive {
+            Ok(page) => Ok(page),
+            Err(failure) => self
+                .nodes
+                .reddit(&post, reply.as_deref())
+                .await
+                .map_err(|browser| anyhow!("{failure}. In a browser: {browser:#}")),
+        }
     }
 }
 type Shared = Arc<App>;
@@ -131,7 +153,7 @@ impl Mcp {
                     "page",
                     &[url.as_str()],
                     PAGE_TTL,
-                    self.0.reader.read(url.clone(), start + FETCH_WORK),
+                    self.0.read_page(url.clone(), start + FETCH_WORK),
                 )
                 .await?;
             Ok(CallToolResult::success(vec![ContentBlock::text(page)]))
