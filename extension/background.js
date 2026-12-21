@@ -153,9 +153,51 @@ function finish(job, { markdown = "", citations = [], error = null }) {
   close(job);
 }
 
+// A CAPTCHA waits for the person. The page to solve it on is kept until Google answers
+// again or it is solved, and the toolbar icon asks for it meanwhile.
+const sorryPage = (url) => {
+  try {
+    const page = new URL(url);
+    return page.origin === "https://www.google.com" && page.pathname.startsWith("/sorry") ? page.href : null;
+  } catch {
+    return null;
+  }
+};
+
+async function waitForCaptcha(page) {
+  if (page) {
+    await chrome.storage.session.set({ captcha: page });
+    chrome.action.setBadgeBackgroundColor({ color: "#b53144" });
+    chrome.action.setBadgeText({ text: "!" });
+  } else {
+    await chrome.storage.session.remove(["captcha", "solving"]);
+    chrome.action.setBadgeText({ text: "" });
+  }
+}
+
+// The CAPTCHA is solved when its tab moves on to Google's own pages.
+chrome.tabs.onUpdated.addListener(async (tabId, { url }) => {
+  if (!url) return;
+  const { solving } = await chrome.storage.session.get("solving");
+  const page = new URL(url);
+  if (tabId !== solving || page.origin !== "https://www.google.com" || page.pathname.startsWith("/sorry")) return;
+  send({ type: "solved" });
+  await waitForCaptcha(null);
+});
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  const { solving } = await chrome.storage.session.get("solving");
+  if (tabId === solving) await chrome.storage.session.remove("solving");
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || message?.target === "offscreen") return;
   if (message.type === "ANSWER") {
+    if (message.error === "captcha") {
+      const page = sorryPage(message.url);
+      if (page) waitForCaptcha(page);
+    } else if (!message.error) {
+      waitForCaptcha(null);
+    }
     // A CAPTCHA page may have lost the job number; it blocks every search anyway.
     if (message.key) finish(Number(message.key), message);
     else for (const job of [...jobs.keys()]) finish(job, message);
@@ -179,9 +221,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const { rejected } = await settings();
       await chrome.storage.local.remove(rejected ? ["server", "token", "rejected", "id"] : ["server", "token", "rejected"]);
       disconnect();
+    } else if (message.type === "SOLVE") {
+      const { captcha } = await chrome.storage.session.get("captcha");
+      if (captcha) {
+        const tab = await chrome.tabs.create({ url: captcha });
+        await chrome.storage.session.set({ solving: tab.id });
+      }
     }
     const { server, name, rejected } = await settings();
-    sendResponse({ state: rejected ? "unauthorized" : state, server, name });
+    const { captcha } = await chrome.storage.session.get("captcha");
+    sendResponse({ state: rejected ? "unauthorized" : state, server, name, captcha: Boolean(captcha) });
   })();
   return true;
 });

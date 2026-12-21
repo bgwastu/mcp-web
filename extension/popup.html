@@ -11,7 +11,7 @@
   p:empty { display: none; }
   #status { padding: 12px; border-radius: 10px; background: light-dark(#EDF0FF,#252E4B); }
   #status[data-state="connected"], a { color: var(--accent); }
-  #error { color: light-dark(#b53144,#ff90a1); }
+  #error, #captcha { color: light-dark(#b53144,#ff90a1); }
   input, button { box-sizing: border-box; border: 1px solid #8886; border-radius: 8px; font: inherit; padding: 8px 10px; }
   input { width: 100%; margin: 5px 0 12px; }
   button { cursor: pointer; background: transparent; }
@@ -21,6 +21,7 @@
 <header><img src="icons/64.png" width="32" height="32" alt=""><strong style="flex:1">MCP Web</strong><small id="version"></small></header>
 <p id="status" role="status">Checking…</p>
 <p id="hint"></p>
+<p id="captcha" hidden>Google asked for a CAPTCHA. <button id="solve">Solve it</button></p>
 <label for="name">Browser name</label>
 <input id="name" maxlength="60" value="Laptop">
 <p id="error" role="alert"></p>

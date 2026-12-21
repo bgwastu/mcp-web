@@ -4,7 +4,7 @@ $("version").textContent = "v" + chrome.runtime.getManifest().version;
 let edited = false;
 $("name").oninput = () => edited = true;
 
-function show({ state, server, name }) {
+function show({ state, server, name, captcha }) {
   $("status").textContent = {
     connected: `Connected to ${server}`,
     connecting: `Connecting to ${server}…`,
@@ -12,6 +12,7 @@ function show({ state, server, name }) {
     disconnected: server ? `Cannot reach ${server}. Retrying.` : "Not connected.",
   }[state];
   $("hint").textContent = server ? "" : HOW;
+  $("captcha").hidden = !captcha;
   $("status").dataset.state = state;
   $("dashboard").hidden = !server;
   if (server) $("dashboard").href = server;
@@ -42,6 +43,7 @@ $("connect").onclick = async () => {
   }
 };
 $("disconnect").onclick = async () => show(await chrome.runtime.sendMessage({ type: "DISCONNECT" }));
+$("solve").onclick = async () => show(await chrome.runtime.sendMessage({ type: "SOLVE" }));
 
 const refresh = async () => show(await chrome.runtime.sendMessage({ type: "STATUS" }));
 refresh();

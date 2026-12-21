@@ -8,9 +8,9 @@
   const key = new URLSearchParams(location.hash.slice(1)).get("_oq");
   const send = (result) => chrome.runtime.sendMessage({ type: "ANSWER", key, ...result });
 
-  // Google sends suspected bots to /sorry/.
+  // Google sends suspected bots to /sorry/. The page is passed on so the person can solve it.
   if (location.pathname.startsWith("/sorry")) {
-    send({ error: "captcha" });
+    send({ error: "captcha", url: location.href });
     return;
   }
   if (!key || new URLSearchParams(location.search).get("udm") !== "50") return;
