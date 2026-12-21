@@ -113,13 +113,14 @@ impl std::error::Error for Partial {}
 const REPLY_LIMIT: &str = "500";
 /// A safeguard, not a limit anyone should meet: how much to read of a thread is for the
 /// client to decide. Past it the lowest scored replies are left out, and counted.
-const REPLY_BUDGET: usize = 1_000_000;
+pub(crate) const REPLY_BUDGET: usize = 1_000_000;
 /// The archive keeps the 1 point and no comments a post had when it was collected, and
 /// takes days to correct them. Until then neither is shown.
 const SETTLING: i64 = 5 * 24 * 3600;
 
 /// A reply, flattened from the archive's tree in reading order.
-struct Reply {
+pub(crate) struct Reply {
+    pub(crate) id: String,
     author: String,
     score: i64,
     body: String,
@@ -127,10 +128,11 @@ struct Reply {
     depth: usize,
     /// Replies the archive left out of its tree.
     hidden: u64,
-    linked: bool,
+    pub(crate) linked: bool,
 }
 fn reply(c: &Value, parent: Option<usize>, depth: usize) -> Reply {
     Reply {
+        id: val(c, "id").to_owned(),
         author: val(c, "author").to_owned(),
         score: c["score"].as_i64().unwrap_or(0),
         body: val(c, "body").trim().to_owned(),
@@ -144,7 +146,7 @@ fn gone(body: &str) -> bool {
     matches!(body, "[deleted]" | "[removed]")
 }
 /// Adds the tree's replies to `out`. Removed replies with no answers are dropped.
-fn flatten(
+pub(crate) fn flatten(
     nodes: &Value,
     parent: Option<usize>,
     depth: usize,
@@ -179,7 +181,7 @@ fn flatten(
 }
 /// Which replies to show. When all do not fit the budget, the lowest scored go
 /// first, and a reply stays with the ones it answers.
-fn shown(replies: &[Reply], budget: usize) -> Vec<bool> {
+pub(crate) fn shown(replies: &[Reply], budget: usize) -> Vec<bool> {
     let cost = |r: &Reply| r.body.chars().count() + r.author.len() + 12;
     if replies.iter().map(cost).sum::<usize>() <= budget {
         return vec![true; replies.len()];
@@ -206,7 +208,12 @@ fn shown(replies: &[Reply], budget: usize) -> Vec<bool> {
     }
     keep
 }
-fn reply_lines(replies: &[Reply], keep: &[bool], scores: bool, mut lost: u64) -> Vec<String> {
+pub(crate) fn reply_lines(
+    replies: &[Reply],
+    keep: &[bool],
+    scores: bool,
+    mut lost: u64,
+) -> Vec<String> {
     let mut omitted: Vec<u64> = replies.iter().map(|r| r.hidden).collect();
     for j in (0..replies.len()).rev() {
         if !keep[j] {
@@ -313,7 +320,7 @@ fn resolved(path: &str) -> Option<(String, Option<String>)> {
 }
 fn cannot(what: &str) -> anyhow::Error {
     Unreadable(format!(
-        "{what} cannot be read here. Reddit threads, share links and a subreddit's newest posts can."
+        "{what} cannot be read here. Reddit threads, share links and a subreddit's newest posts can, and a connected browser with the current extension also reads its other lists."
     ))
     .into()
 }
@@ -343,7 +350,7 @@ async fn reddit(r: &Reader, host: &str, path: &[&str]) -> Result<Option<String>>
                     val(p, "title"),
                     val(p, "id"),
                     date(p),
-                    counts(p)
+                    counts(p, false)
                 )
             });
             Ok(Some(format!(
@@ -363,25 +370,26 @@ fn date(post: &Value) -> String {
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
 }
-/// ` · 17 points · 58 comments` once the archive has the real numbers.
-fn counts(post: &Value) -> String {
+/// ` · 17 points · 58 comments` once the numbers are real: the archive's are not for days,
+/// and a browser's always are.
+fn counts(post: &Value, live: bool) -> String {
     let count = |n: &Value, noun: &str| {
         let n = n.as_i64().unwrap_or(0);
         format!(" · {n} {noun}{}", if n == 1 { "" } else { "s" })
     };
-    if !settled(post) {
+    if !live && !settled(post) {
         return String::new();
     }
     count(&post["score"], "point") + &count(&post["num_comments"], "comment")
 }
-fn header(p: &Value) -> String {
+pub(crate) fn header(p: &Value, live: bool) -> String {
     let mut text = format!(
         "# {}\nr/{} · u/{} · {}{}",
         val(p, "title"),
         val(p, "subreddit"),
         val(p, "author"),
         date(p),
-        counts(p)
+        counts(p, live)
     );
     let body = val(p, "selftext").trim();
     if !body.is_empty() && !gone(body) {
@@ -448,7 +456,7 @@ async fn thread(r: &Reader, id: &str, linked: Option<&str>) -> Result<String> {
     let post = posts
         .get(0)
         .ok_or_else(|| anyhow!("The archive does not have this thread"))?;
-    let mut text = header(post);
+    let mut text = header(post, false);
     if replies.is_empty() && lost == 0 {
         // Fresh threads have replies the archive has not collected yet.
         if !settled(post) || post["num_comments"].as_i64().unwrap_or(0) > 0 {
@@ -830,12 +838,12 @@ mod tests {
         let old = json!({"title":"Why","subreddit":"rust","author":"x","created_utc":1_700_000_000,
             "score":121,"num_comments":99,"selftext":"Body text","is_self":true,"url":"https://www.reddit.com/r/rust/comments/a/"});
         assert_eq!(
-            header(&old),
+            header(&old, false),
             "# Why\nr/rust · u/x · 2023-11-14 · 121 points · 99 comments\n\nBody text"
         );
         let fresh = json!({"title":"New","subreddit":"rust","author":"y","created_utc":Utc::now().timestamp(),
             "score":1,"num_comments":0,"selftext":"[removed]","is_self":false,"url":"https://example.com/a"});
-        let text = header(&fresh);
+        let text = header(&fresh, false);
         assert!(text.starts_with("# New\nr/rust · u/y · "), "{text}");
         assert!(
             !text.contains("points") && !text.contains("[removed]"),

@@ -2,7 +2,11 @@
 //! Google AI Mode, and a search waits for a node that is busy or resting before it gives
 //! up on it. Parallel Search answers only when no node can in time.
 
-use crate::{db, reader::without_anchors};
+use crate::{
+    db,
+    reader::without_anchors,
+    reddit::{self, Refused},
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use serde::{Deserialize, Serialize};
@@ -67,6 +71,8 @@ const CAPTCHA_REST: Duration = Duration::from_secs(60);
 const CAPTCHA_REST_MAX: Duration = Duration::from_secs(30 * 60);
 const CAPTCHA_REASON: &str = "Google asked for a CAPTCHA";
 const QUOTA_REST: Duration = Duration::from_secs(6 * 3600);
+/// Reddit lets a session read 100 threads in 10 minutes. The last few are left for the person.
+const RESERVE: f64 = 5.0;
 
 pub const PARALLEL_URL: &str = "https://api.parallel.ai/v1/search";
 
@@ -85,6 +91,9 @@ struct Hello {
     name: String,
     #[serde(default)]
     version: String,
+    /// What the extension can do besides answer questions for Google.
+    #[serde(default)]
+    caps: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +112,16 @@ enum FromNode {
         #[serde(default)]
         citations: Vec<String>,
         error: Option<String>,
+        #[serde(default)]
+        quota: Option<Quota>,
     },
+}
+
+/// What Reddit says is left of a browser's limit, and the seconds until it starts again.
+#[derive(Deserialize, Clone, Copy)]
+struct Quota {
+    remaining: f64,
+    reset: f64,
 }
 
 enum Event {
@@ -112,6 +130,7 @@ enum Event {
         markdown: String,
         citations: Vec<String>,
         error: Option<String>,
+        quota: Option<Quota>,
     },
 }
 
@@ -123,6 +142,7 @@ struct Running {
 
 struct Node {
     name: String,
+    caps: Vec<String>,
     connection: u64,
     outbox: mpsc::UnboundedSender<String>,
     jobs: HashMap<u64, Running>,
@@ -137,6 +157,8 @@ struct State {
     strikes: HashMap<String, u32>,
     // When a node may be asked its next question for Google.
     spaced: HashMap<String, Instant>,
+    // What is left of each node's Reddit limit for threads, and when it starts again.
+    quota: HashMap<String, (f64, Instant)>,
     counter: u64,
 }
 
@@ -155,6 +177,8 @@ struct Job<'a> {
     name: String,
     id: u64,
     google: bool,
+    /// A Reddit read through the node's tab.
+    live: bool,
     events: mpsc::UnboundedReceiver<Event>,
 }
 impl Drop for Job<'_> {
@@ -202,7 +226,7 @@ enum Assigned<'a> {
     Wait {
         until: Option<Instant>,
         open: bool,
-        why: &'static str,
+        why: anyhow::Error,
     },
     /// Every node it could use has failed it already.
     NoNode,
@@ -223,6 +247,12 @@ const GOOGLE: Limits = Limits {
     patience: Duration::from_secs(PATIENCE_SECS),
     tries: TRIES,
     per_node: TRIES,
+};
+/// A Reddit read is a few requests: it is given less time than a question for Google.
+const LIVE: Limits = Limits {
+    patience: Duration::from_secs(25),
+    tries: 2,
+    per_node: 1,
 };
 const REDDIT: Limits = Limits {
     patience: NODES,
@@ -280,7 +310,13 @@ impl Nodes {
                 return;
             }
         }
-        let connection = self.join(&hello.id, &name, outbox);
+        let caps = hello
+            .caps
+            .into_iter()
+            .filter(|c| c.len() <= 32)
+            .take(8)
+            .collect();
+        let connection = self.join(&hello.id, &name, caps, outbox);
         drop(guard);
         let mut alive = socket
             .send(Message::Text(json!({"type":"ready"}).to_string().into()))
@@ -330,7 +366,13 @@ impl Nodes {
         Ok(())
     }
 
-    fn join(&self, id: &str, name: &str, outbox: mpsc::UnboundedSender<String>) -> u64 {
+    fn join(
+        &self,
+        id: &str,
+        name: &str,
+        caps: Vec<String>,
+        outbox: mpsc::UnboundedSender<String>,
+    ) -> u64 {
         let mut state = self.state();
         state.counter += 1;
         let connection = state.counter;
@@ -338,6 +380,7 @@ impl Nodes {
             id.to_owned(),
             Node {
                 name: name.to_owned(),
+                caps,
                 connection,
                 outbox,
                 jobs: HashMap::new(),
@@ -383,12 +426,14 @@ impl Nodes {
                 markdown,
                 citations,
                 error,
+                quota,
             } => (
                 job,
                 Event::Done {
                     markdown,
                     citations,
                     error,
+                    quota,
                 },
             ),
         };
@@ -424,19 +469,31 @@ impl Nodes {
         per_node: u32,
     ) -> Assigned<'_> {
         let google = command["type"] == "search";
+        let live = command["type"] == "reddit_live";
+        // Threads count against Reddit's limit; lists are loaded the way a page loads them.
+        let threads = live && command["kind"] == "thread";
         let mut state = self.state();
         let now = Instant::now();
         state.resting.retain(|_, (until, _)| *until > now);
         state.spaced.retain(|_, until| *until > now);
         let mut best: Option<(String, (u32, usize, u64))> = None;
         let mut until: Option<Instant> = None;
-        let (mut usable, mut open, mut rest) = (false, false, false);
+        let (mut usable, mut open, mut rest, mut spent) = (false, false, false, false);
         for (id, node) in &state.online {
             let failures = failed.get(id).copied().unwrap_or(0);
-            if failures >= per_node {
+            if failures >= per_node || (live && !node.caps.iter().any(|c| c == reddit::CAP)) {
                 continue;
             }
             usable = true;
+            if threads
+                && let Some(&(remaining, resets)) = state.quota.get(id)
+                && remaining <= RESERVE
+                && resets > now
+            {
+                until = Some(until.map_or(resets, |first| first.min(resets)));
+                spent = true;
+                continue;
+            }
             if google {
                 if node.jobs.values().any(|running| running.google) {
                     open = true;
@@ -463,10 +520,14 @@ impl Nodes {
                 Assigned::Wait {
                     until,
                     open,
-                    why: if rest {
-                        "every connected browser is resting"
+                    why: if spent {
+                        let wait =
+                            until.map_or(0.0, |at| at.saturating_duration_since(now).as_secs_f64());
+                        Refused::Quota(wait.ceil() as u64).into()
+                    } else if rest {
+                        anyhow!("every connected browser is resting")
                     } else {
-                        "every connected browser is busy"
+                        anyhow!("every connected browser is busy")
                     },
                 }
             } else if state.online.is_empty() {
@@ -490,6 +551,7 @@ impl Nodes {
             node: id,
             id: job,
             google,
+            live,
             events: receiver,
         })
     }
@@ -525,6 +587,28 @@ impl Nodes {
     pub async fn reddit(&self, post: &str, comment: Option<&str>) -> Result<String> {
         let command = json!({"type":"reddit","post":post,"comment":comment});
         Ok(self.run(command, &REDDIT).await?.1)
+    }
+
+    /// A Reddit thread or list as a connected browser reads it, signed in to Reddit. What comes
+    /// back is data, which `Live::render` turns into text. A browser whose limit is nearly
+    /// used up is not asked for threads, and one that Reddit turns away says why.
+    pub async fn reddit_live(&self, command: Value) -> Result<String> {
+        {
+            let state = self.state();
+            ensure!(!state.online.is_empty(), "no browser is connected");
+            ensure!(
+                state
+                    .online
+                    .values()
+                    .any(|node| node.caps.iter().any(|c| c == reddit::CAP)),
+                "no connected browser has an extension that reads Reddit"
+            );
+        }
+        match self.run(command, &LIVE).await {
+            Ok((_, payload, _)) => Ok(payload),
+            // Reddit's own reason, without the name of the browser in front of it.
+            Err(e) => Err(e.downcast::<Refused>().map_or_else(|e| e, Into::into)),
+        }
     }
 
     /// Ask nodes until one returns text, with its name and the links it cited. A search
@@ -569,7 +653,7 @@ impl Nodes {
                 }
                 Assigned::Wait { until, open, why } => {
                     if tries == 0 {
-                        failure = anyhow!(why);
+                        failure = why;
                     }
                     (until, open)
                 }
@@ -611,10 +695,14 @@ impl Nodes {
             markdown,
             citations,
             error,
+            quota,
         } = done
         else {
             bail!("unexpected reply");
         };
+        if job.live {
+            return self.finish_live(job, markdown, error, quota);
+        }
         if let Some(error) = error {
             let mut state = self.state();
             let now = Instant::now();
@@ -654,6 +742,33 @@ impl Nodes {
         // Now and then AI Mode shows only the web results it found, with nothing written.
         ensure!(!is_results_list(&markdown), "no written answer");
         Ok((markdown, citations))
+    }
+}
+
+impl Nodes {
+    /// What a browser sent for a Reddit read, and what it says is left of its limit.
+    fn finish_live(
+        &self,
+        job: &Job<'_>,
+        payload: String,
+        error: Option<String>,
+        quota: Option<Quota>,
+    ) -> Result<(String, Vec<String>)> {
+        let mut state = self.state();
+        let now = Instant::now();
+        if let Some(error) = error {
+            let refused = Refused::parse(&error);
+            if let Refused::Quota(seconds) = refused {
+                let resets = now + Duration::from_secs(seconds);
+                state.quota.insert(job.node.clone(), (0.0, resets));
+            }
+            return Err(refused.into());
+        }
+        if let Some(Quota { remaining, reset }) = quota {
+            let resets = now + Duration::from_secs_f64(reset.max(0.0));
+            state.quota.insert(job.node.clone(), (remaining, resets));
+        }
+        Ok((payload, Vec::new()))
     }
 }
 
@@ -1123,12 +1238,18 @@ mod tests {
                 "https://x.medium.com/b".to_owned(),
             ],
             error: error.map(str::to_owned),
+            quota: None,
         }
     }
 
     fn join(nodes: &Nodes, id: &str) -> mpsc::UnboundedReceiver<String> {
+        join_with(nodes, id, &[])
+    }
+
+    fn join_with(nodes: &Nodes, id: &str, caps: &[&str]) -> mpsc::UnboundedReceiver<String> {
         let (outbox, inbox) = mpsc::unbounded_channel();
-        nodes.join(id, id, outbox);
+        let caps = caps.iter().map(|c| (*c).to_owned()).collect();
+        nodes.join(id, id, caps, outbox);
         inbox
     }
 
@@ -1247,6 +1368,177 @@ mod tests {
             nodes.deliver("laptop", result(id, "# Title", None));
         });
         assert_eq!(thread.unwrap(), "# Title");
+    }
+
+    fn thread_command() -> Value {
+        json!({"type": "reddit_live", "kind": "thread", "post": "abc123", "comment": null})
+    }
+
+    fn list_command() -> Value {
+        json!({"type": "reddit_live", "kind": "list", "sub": "rust", "sort": "top", "t": "day", "count": 25})
+    }
+
+    fn live_result(
+        job: u64,
+        payload: &str,
+        error: Option<&str>,
+        quota: Option<(f64, f64)>,
+    ) -> FromNode {
+        FromNode::Result {
+            job,
+            markdown: payload.to_owned(),
+            citations: Vec::new(),
+            error: error.map(str::to_owned),
+            quota: quota.map(|(remaining, reset)| Quota { remaining, reset }),
+        }
+    }
+
+    /// The browser takes its next job and answers it. Gives the job it was sent.
+    async fn answer(
+        nodes: &Nodes,
+        id: &str,
+        inbox: &mut mpsc::UnboundedReceiver<String>,
+        reply: impl FnOnce(u64) -> FromNode,
+    ) -> Value {
+        let message = command(inbox).await;
+        let job = message["job"].as_u64().unwrap();
+        nodes.deliver(id, FromNode::Ack { job });
+        nodes.deliver(id, reply(job));
+        message
+    }
+
+    fn refused(error: anyhow::Error) -> Refused {
+        error.downcast::<Refused>().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_browser_that_reads_reddit_live_is_asked() {
+        let nodes = Nodes::default();
+        let error = nodes.reddit_live(thread_command()).await.unwrap_err();
+        assert_eq!(error.to_string(), "no browser is connected");
+
+        let mut old = join(&nodes, "old");
+        let error = nodes.reddit_live(thread_command()).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "no connected browser has an extension that reads Reddit"
+        );
+
+        let mut new = join_with(&nodes, "new", &[reddit::CAP]);
+        let (page, sent) = tokio::join!(
+            nodes.reddit_live(thread_command()),
+            answer(&nodes, "new", &mut new, |job| live_result(
+                job,
+                "{\"kind\":\"thread\"}",
+                None,
+                None
+            ))
+        );
+        assert_eq!(page.unwrap(), "{\"kind\":\"thread\"}");
+        assert_eq!(
+            (sent["type"].as_str(), sent["kind"].as_str()),
+            (Some("reddit_live"), Some("thread"))
+        );
+        // The old browser never heard of any of it.
+        assert!(old.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browser_near_its_limit_is_kept_for_the_person() {
+        let nodes = Nodes::default();
+        let mut laptop = join_with(&nodes, "laptop", &[reddit::CAP]);
+        // Reddit says 4 of the 100 requests are left, for another 100 seconds.
+        let (page, _) = tokio::join!(
+            nodes.reddit_live(thread_command()),
+            answer(&nodes, "laptop", &mut laptop, |job| live_result(
+                job,
+                "{}",
+                None,
+                Some((4.0, 100.0))
+            ))
+        );
+        assert!(page.is_ok());
+        let error = nodes.reddit_live(thread_command()).await.unwrap_err();
+        assert_eq!(refused(error), Refused::Quota(100));
+
+        // A list is loaded the way a page loads it, so it is not held back.
+        let (list, _) = tokio::join!(
+            nodes.reddit_live(list_command()),
+            answer(&nodes, "laptop", &mut laptop, |job| live_result(
+                job, "{}", None, None
+            ))
+        );
+        assert!(list.is_ok());
+
+        // When the limit starts again, threads are read again.
+        tokio::time::advance(Duration::from_secs(101)).await;
+        let (page, _) = tokio::join!(
+            nodes.reddit_live(thread_command()),
+            answer(&nodes, "laptop", &mut laptop, |job| live_result(
+                job, "{}", None, None
+            ))
+        );
+        assert!(page.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_reddit_refuses_is_passed_on_in_its_own_words() {
+        let nodes = Nodes::default();
+        let mut laptop = join_with(&nodes, "laptop", &[reddit::CAP]);
+        let (page, _) = tokio::join!(
+            nodes.reddit_live(thread_command()),
+            answer(&nodes, "laptop", &mut laptop, |job| live_result(
+                job,
+                "",
+                Some("reddit_quota:50"),
+                None
+            ))
+        );
+        assert_eq!(refused(page.unwrap_err()), Refused::Quota(50));
+        // The limit is remembered, so Reddit is not asked again before it ends.
+        let error = nodes.reddit_live(thread_command()).await.unwrap_err();
+        assert_eq!(refused(error), Refused::Quota(50));
+        while let Ok(message) = laptop.try_recv() {
+            assert!(message.contains("\"cancel\""), "{message}");
+        }
+
+        let (page, _) = tokio::join!(
+            nodes.reddit_live(list_command()),
+            answer(&nodes, "laptop", &mut laptop, |job| live_result(
+                job,
+                "",
+                Some("reddit_restricted:private"),
+                None
+            ))
+        );
+        assert_eq!(
+            refused(page.unwrap_err()),
+            Refused::Restricted("private".into())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_browser_reads_what_one_was_refused() {
+        let nodes = Nodes::default();
+        let mut first = join_with(&nodes, "first", &[reddit::CAP]);
+        let mut second = join_with(&nodes, "second", &[reddit::CAP]);
+        // The browser that joined last is asked first.
+        let (page, ..) = tokio::join!(
+            nodes.reddit_live(thread_command()),
+            answer(&nodes, "second", &mut second, |job| live_result(
+                job,
+                "",
+                Some("reddit_blocked"),
+                None
+            )),
+            answer(&nodes, "first", &mut first, |job| live_result(
+                job,
+                "{\"kind\":\"thread\"}",
+                None,
+                None
+            ))
+        );
+        assert_eq!(page.unwrap(), "{\"kind\":\"thread\"}");
     }
 
     #[test]

@@ -2,6 +2,7 @@ mod cache;
 mod db;
 mod feed;
 mod reader;
+mod reddit;
 mod search;
 mod sources;
 
@@ -16,6 +17,7 @@ use axum::{
 };
 use cache::Results;
 use reader::Reader;
+use reddit::{Live, Refused};
 use reqwest::Url;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{
@@ -47,6 +49,8 @@ use subtle::ConstantTimeEq;
 
 const SEARCH_TTL: Duration = Duration::from_secs(6 * 3600);
 const PAGE_TTL: Duration = Duration::from_secs(30 * 60);
+// Reddit moves faster, and what a browser may read of it in ten minutes is limited.
+const REDDIT_TTL: Duration = Duration::from_secs(10 * 60);
 // Most MCP clients abandon a call after 60 seconds.
 const FETCH_DEADLINE: Duration = Duration::from_secs(55);
 // Reading stops a little earlier so its own error is reported instead of the generic timeout.
@@ -133,8 +137,28 @@ impl App {
     }
 }
 impl App {
-    /// A Reddit thread the archive cannot give in time is read in a browser.
+    /// A Reddit page as a connected browser reads it, signed in to Reddit: live, with scores,
+    /// and a thread whole up to 500 comments.
+    async fn read_live(&self, live: &Live) -> Result<String> {
+        live.render(&self.nodes.reddit_live(live.command()).await?)
+    }
+
+    /// A Reddit page is read by a browser signed in to Reddit when one can. Otherwise, or when
+    /// Reddit turns it away, a thread comes from the archive and then from a hidden frame, and
+    /// a subreddit's newest posts from the archive. If nothing works, Reddit's reason is told.
     async fn read_page(&self, url: Url, deadline: Instant) -> Result<String> {
+        let refused = match Live::from_url(&url) {
+            Some(live) => match self.read_live(&live).await {
+                Ok(page) => return Ok(page),
+                Err(why) => why.downcast::<Refused>().ok(),
+            },
+            None => None,
+        };
+        settle(self.read_elsewhere(url, deadline).await, refused)
+    }
+
+    /// A Reddit thread the archive cannot give in time is read in a browser.
+    async fn read_elsewhere(&self, url: Url, deadline: Instant) -> Result<String> {
         let Some((post, reply)) = sources::reddit_post(&url) else {
             return self.reader.read(url, deadline).await;
         };
@@ -153,6 +177,15 @@ impl App {
                 None => Err(anyhow!("{failure}. In a browser: {browser:#}")),
             },
         }
+    }
+}
+
+/// What the other ways read, unless they failed too and a browser was turned away by Reddit:
+/// that is what matters to whoever asked.
+fn settle(read: Result<String>, refused: Option<Refused>) -> Result<String> {
+    match (read, refused) {
+        (Err(_), Some(why)) => Err(why.into()),
+        (read, _) => read,
     }
 }
 type Shared = Arc<App>;
@@ -222,13 +255,18 @@ impl Mcp {
             ensure!(args.url.len() <= 8192, "URL is too long");
             let url = Reader::url(args.url.trim())?;
             let url = reader::source_url(url.as_str())?;
+            let ttl = if reddit::on_reddit(&url) {
+                REDDIT_TTL
+            } else {
+                PAGE_TTL
+            };
             let page: String = self
                 .0
                 .results
                 .get_or_load(
                     "page",
                     &[url.as_str()],
-                    PAGE_TTL,
+                    ttl,
                     self.0.read_page(url.clone(), start + FETCH_WORK),
                 )
                 .await?;
@@ -554,6 +592,22 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         format!("http://{address}/v1/search")
+    }
+
+    #[test]
+    fn reddits_reason_is_told_only_when_nothing_else_read_the_page() {
+        let archive = || Err(anyhow!("Reddit archive: no answer"));
+        let quota = || Some(Refused::Quota(214));
+        assert_eq!(settle(Ok("page".into()), quota()).unwrap(), "page");
+        assert_eq!(
+            settle(archive(), quota()).unwrap_err().to_string(),
+            "Reddit's request limit for this browser is used up. Retry in 214 s."
+        );
+        // With no browser to blame, the archive's own failure is what there is to say.
+        assert_eq!(
+            settle(archive(), None).unwrap_err().to_string(),
+            "Reddit archive: no answer"
+        );
     }
 
     async fn done(app: App, name: &str) {

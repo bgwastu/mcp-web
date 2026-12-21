@@ -37,7 +37,11 @@ Search operators are what make Google doubt a browser: 41% of the searches with 
 
 The extension connects out to the server over a WebSocket, so the browser needs no open port.
 
-`fetch` reads Reddit threads, comment links, share links and a subreddit's latest posts from the [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive, whole thread at once. The archive runs days behind and keeps a post's first score until it catches up, so scores are shown only for posts over five days old. A thread it does not have yet is loaded by a connected browser in a hidden frame, without your Reddit cookies, which returns the comments the page shows, often fewer than the whole thread.
+`fetch` reads Reddit through a connected browser that is signed in to Reddit, as the person who owns it. A thread comes with its scores and its first 500 comments (the rest are counted), and a subreddit's list in any sort (`hot`, `new`, `top` or `controversial` with a period, `rising`) as 25 posts with their points, comments and age. The extension does this in a Reddit tab it opens in the background and closes after about a minute of no use. The server sends it names and ids, never an address, and it builds what it fetches itself.
+
+Reddit lets a session read 100 threads in 10 minutes and says how many are left with each answer. The server keeps 5 for the person, and when a browser is out of them it says when to retry instead of asking. Lists are loaded the way the page loads more posts, which has a larger limit. Reddit search is not read: `search` with `site:reddit.com` finds threads. Reddit's policy does not allow collecting its data without approval, and an account used this way can be limited, so sign the browser profile in to an account you can afford that for.
+
+Without such a browser, or when Reddit turns it away, a thread comes from the [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive, whole thread at once. The archive runs days behind and keeps a post's first score until it catches up, so scores are shown only for posts over five days old. A thread it does not have yet is loaded by a connected browser in a hidden frame, without your Reddit cookies, which returns the comments the page shows, often fewer than the whole thread. A subreddit's newest posts also come from the archive then. Pages are kept for 10 minutes.
 
 ### Install or update manually
 
