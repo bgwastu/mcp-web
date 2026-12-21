@@ -1,6 +1,7 @@
 //! RSS, Atom and JSON Feed as a list, so a source can be followed without searching for it.
 
 use feed_rs::model::Entry;
+use scraper::{ElementRef, Html, Node};
 
 /// How much of what an entry says is kept. The link leads to the rest.
 const TEASER: usize = 300;
@@ -39,84 +40,50 @@ fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The words of some HTML: its markup is dropped, and each block, line break and list item
-/// starts a new sentence-sized piece, so words from two of them never run together.
+/// Elements that sit inside a line of text, so that the words on either side of one stay as
+/// they were written: `<a>12</a>.` is `12.`, not `12 .`.
+const INLINE: [&str; 33] = [
+    "a", "abbr", "acronym", "b", "bdi", "bdo", "big", "cite", "code", "data", "del", "dfn", "em",
+    "font", "i", "img", "ins", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strike",
+    "strong", "sub", "sup", "time", "tt", "u", "var",
+];
+
+/// The words of some HTML, read as a browser reads it: markup is dropped and entities such as
+/// `&rsquo;` and `&#8217;` become their characters. Each block, line break and list item starts
+/// a new sentence-sized piece, so words from two of them never run together.
 fn words(html: &str) -> String {
     if !html.contains(['<', '&']) {
         return squash(html);
     }
     let mut text = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(open) = rest.find('<') {
-        text.push_str(&rest[..open]);
-        let Some(close) = rest[open..].find('>') else {
-            rest = "";
-            break;
-        };
-        let tag = rest[open + 1..open + close].trim_start_matches('/');
-        let name: String = tag
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        // What a script or a style holds is no words.
-        if matches!(name.as_str(), "script" | "style") && !rest[open..].starts_with("</") {
-            let end = format!("</{name}");
-            let skip = rest[open..]
-                .to_ascii_lowercase()
-                .find(&end)
-                .and_then(|at| rest[open + at..].find('>').map(|gt| open + at + gt));
-            rest = skip.map_or("", |at| &rest[at + 1..]);
-            continue;
-        }
-        text.push(' ');
-        rest = &rest[open + close + 1..];
-    }
-    text.push_str(rest);
-    squash(&unescape(&text))
+    gather(Html::parse_fragment(html).root_element(), &mut text);
+    squash(&text)
 }
 
-/// The characters HTML writes as `&amp;`, `&#8217;` and the like.
-fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let Some(end) = rest.find(';').filter(|&end| end <= 10) else {
-            out.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let name = &rest[1..end];
-        let found = match name {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "nbsp" => Some(' '),
-            _ => name
-                .strip_prefix('#')
-                .and_then(|n| match n.strip_prefix(['x', 'X']) {
-                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                    None => n.parse().ok(),
-                })
-                .and_then(char::from_u32),
-        };
-        match found {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
+fn gather(element: ElementRef<'_>, text: &mut String) {
+    for child in element.children() {
+        match child.value() {
+            Node::Text(words) => text.push_str(&words.text),
+            Node::Element(found) => {
+                let name = found.name();
+                // What a script or a style holds is no words.
+                if matches!(name, "script" | "style") {
+                    continue;
+                }
+                let block = !INLINE.contains(&name);
+                if block {
+                    text.push(' ');
+                }
+                if let Some(inner) = ElementRef::wrap(child) {
+                    gather(inner, text);
+                }
+                if block {
+                    text.push(' ');
+                }
             }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
+            _ => {}
         }
     }
-    out.push_str(rest);
-    out
 }
 
 /// The start of `text`, ending at a word when there is one in the second half.
@@ -257,6 +224,13 @@ mod tests {
         assert_eq!(
             words("<style>p{color:red}</style><p>Hi</p><script>x()</script>"),
             "Hi"
+        );
+        // Named entities too, and an inline element keeps its neighbours' punctuation.
+        assert_eq!(
+            words(
+                "<p>We&rsquo;ve built <a href=\"/x\"><tt>2d12a47</tt></a>. It&hellip; <code>a</code>, <em>b</em>!</p>"
+            ),
+            "We\u{2019}ve built 2d12a47. It\u{2026} a, b!"
         );
         assert_eq!(words("plain & simple"), "plain & simple");
         assert_eq!(words("a &bogus; b <unclosed"), "a &bogus; b");
