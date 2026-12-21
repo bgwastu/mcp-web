@@ -17,7 +17,9 @@ let liveQueue = Promise.resolve(); // jobs wait for each other: one tab, one req
 
 /** A request from the server as a plan, or an error when it asks for anything else. */
 function livePlan(message) {
-  const id = /^[a-z0-9]{1,12}$/i;
+  // Only letters and digits go into the address. Comment ids are 13 long now, so the length is no
+  // check: a 12 turned every link to a comment away.
+  const id = /^[a-z0-9]{1,32}$/i;
   const community = /^[A-Za-z0-9_]{2,21}$/;
   if (message.kind === "thread") {
     if (!id.test(message.post || "") || (message.comment && !id.test(message.comment))) {
