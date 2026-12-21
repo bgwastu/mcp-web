@@ -324,6 +324,31 @@ fn cannot(what: &str) -> anyhow::Error {
     ))
     .into()
 }
+/// A subreddit's newest posts in the archive, which runs days behind, so each says when it was
+/// made. A list of nothing says nothing: a community that does not exist, or that the archive
+/// lacks, is told as such, so that Reddit's own reason can take its place.
+fn archived_posts(subreddit: &str, posts: &Value) -> Result<String> {
+    let found = list(posts);
+    if found.is_empty() {
+        return Err(Unreadable(format!(
+            "The Reddit archive has no posts for r/{subreddit}."
+        ))
+        .into());
+    }
+    let lines = found.iter().map(|p| {
+        format!(
+            "- [{}](https://www.reddit.com/comments/{}/) · {}{}",
+            val(p, "title"),
+            val(p, "id"),
+            date(p),
+            counts(p, false)
+        )
+    });
+    Ok(format!(
+        "# r/{subreddit}: latest archived posts\n\n{}",
+        lines.collect::<Vec<_>>().join("\n")
+    ))
+}
 async fn reddit(r: &Reader, host: &str, path: &[&str]) -> Result<Option<String>> {
     match target(host, path) {
         Target::Post { id, reply } => thread(r, id, reply).await.map(Some),
@@ -343,20 +368,7 @@ async fn reddit(r: &Reader, host: &str, path: &[&str]) -> Result<Option<String>>
                 &[("subreddit", subreddit), ("limit", "25"), ("sort", "desc")],
             )
             .await?;
-            // The archive runs days behind, so each post says when it was made.
-            let lines = list(&posts).iter().map(|p| {
-                format!(
-                    "- [{}](https://www.reddit.com/comments/{}/) · {}{}",
-                    val(p, "title"),
-                    val(p, "id"),
-                    date(p),
-                    counts(p, false)
-                )
-            });
-            Ok(Some(format!(
-                "# r/{subreddit}: latest archived posts\n\n{}",
-                lines.collect::<Vec<_>>().join("\n")
-            )))
+            archived_posts(subreddit, &posts).map(Some)
         }
         Target::Other => Err(cannot("This Reddit page")),
     }
@@ -726,6 +738,20 @@ mod tests {
         assert_eq!(
             target("www.reddit.com", &["r", "rust", "new"]),
             Target::Listing("rust")
+        );
+    }
+
+    #[test]
+    fn an_empty_archive_list_is_told_as_nothing_found() {
+        let none = json!([]);
+        assert_eq!(
+            archived_posts("nosuchsub", &none).unwrap_err().to_string(),
+            "The Reddit archive has no posts for r/nosuchsub."
+        );
+        let some = json!([{"id": "abc", "title": "Hello", "created_utc": 1_700_000_000, "score": 12, "num_comments": 3}]);
+        assert_eq!(
+            archived_posts("rust", &some).unwrap(),
+            "# r/rust: latest archived posts\n\n- [Hello](https://www.reddit.com/comments/abc/) · 2023-11-14 · 12 points · 3 comments"
         );
     }
 
