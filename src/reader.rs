@@ -1,5 +1,9 @@
 use crate::sources;
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use htmd::{
+    element_handler::{Context as Place, ContextKind, Element, HandlerResult, Handlers},
+    node::{Node, NodeType},
+};
 use reqwest::{Client, Response, Url};
 use serde_json::{Value, json};
 use std::{
@@ -317,7 +321,7 @@ impl Reader {
             if !mime.contains("html") {
                 return Ok((raw, true));
             }
-            return Ok((markdown(raw).await?, false));
+            return Ok((markdown(raw, &url).await?, false));
         }
         bail!("Too many redirects")
     }
@@ -384,7 +388,11 @@ impl Reader {
                             if let Some(loc) = snapshot["url"].as_str() {
                                 Self::validate(&Url::parse(loc)?).await?;
                             }
-                            return markdown(html.to_owned()).await;
+                            let base = snapshot["url"]
+                                .as_str()
+                                .and_then(|location| Url::parse(location).ok())
+                                .unwrap_or_else(|| url.clone());
+                            return markdown(html.to_owned(), &base).await;
                         }
                         if !followed_published_link
                             && let Some(link) = snapshot["publishedUrl"].as_str()
@@ -607,6 +615,38 @@ async fn pdf_text(body: Vec<u8>) -> Result<String> {
     }
     Ok(text.to_owned())
 }
+/// The part of a page asked for: from character `offset`, at most `max` characters long,
+/// and cut at the end of a line when one falls in the second half. A page that goes on
+/// says where. Asked for nothing in particular it is returned whole, so whoever receives
+/// it decides how much of it to keep.
+pub fn window(page: &str, offset: usize, max: Option<usize>) -> Result<String> {
+    if offset == 0 && max.is_none() {
+        return Ok(page.to_owned());
+    }
+    ensure!(max != Some(0), "Use max_chars of 1 or more");
+    let total = page.chars().count();
+    ensure!(
+        offset == 0 || offset < total,
+        "The offset is past the end: the page has {total} characters"
+    );
+    let at = |n: usize| page.char_indices().nth(n).map_or(page.len(), |(i, _)| i);
+    let from = at(offset);
+    let mut end = max.map_or(total, |m| offset.saturating_add(m).min(total));
+    let mut part = &page[from..at(end)];
+    if end < total
+        && let Some(line) = part.rfind('\n').filter(|&i| i >= part.len() / 2)
+    {
+        part = &part[..=line];
+        end = offset + part.chars().count();
+    }
+    let mut text = part.to_owned();
+    if end < total {
+        text.truncate(text.trim_end().len());
+        text.push_str(&format!("\n\n[Continue with offset {end} of {total}.]"));
+    }
+    Ok(text)
+}
+
 /// Links to a place on the same page (`[§](#examples)`, `[name](#method.name)`) lead
 /// nowhere once the page is text, so only their words stay.
 pub fn without_anchors(text: &str) -> String {
@@ -649,13 +689,86 @@ pub fn without_anchors(text: &str) -> String {
     out
 }
 
-async fn markdown(html: String) -> Result<String> {
-    use htmd::element_handler::{Element, Handlers};
+/// Whether a node shows words. Pictures, icons and spacing are not words.
+fn shows_text(node: &Node<'_>) -> bool {
+    match node.node_type() {
+        NodeType::Text => node.text().is_some_and(|text| !text.trim().is_empty()),
+        NodeType::Element => {
+            !matches!(
+                node.tag_name(),
+                Some("img" | "svg" | "script" | "style" | "template")
+            ) && node.children().iter().any(|child| shows_text(&child))
+        }
+        _ => false,
+    }
+}
+
+/// Where a link leads as one URL a reader can use, or none when it leads nowhere that can
+/// be followed from text: a place on the same page, a script, a mail address.
+fn destination(base: &Url, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with('#') {
+        return None;
+    }
+    let url = base.join(href).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let (mut here, mut there) = (base.clone(), url.clone());
+    here.set_fragment(None);
+    there.set_fragment(None);
+    if here == there {
+        return None;
+    }
+    // A parenthesis that has no partner ends the link early.
+    let mut depth = 0i32;
+    let balanced = url.as_str().chars().all(|c| {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        depth >= 0
+    }) && depth == 0;
+    let url = url.to_string();
+    Some(if balanced {
+        url
+    } else {
+        url.replace('(', "%28").replace(')', "%29")
+    })
+}
+
+/// A link as its words and one clean URL. The converter's own would write `\&` for every
+/// `&` in the address, keep the link's title and a line break inside the words as `&#10;`,
+/// and leave a relative address as it is, which nothing reading the text can follow. A link
+/// with no words, such as a picture, has nothing to show and goes.
+fn link_markdown(base: &Url, handlers: &dyn Handlers, link: &Element) -> Option<HandlerResult> {
+    if !shows_text(link.node) {
+        return None;
+    }
+    let inline = Place {
+        kind: ContextKind::Inline,
+        ..link.context
+    };
+    let words = handlers.walk_children_content(link.node, inline);
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let href = link.node.attr("href");
+    match destination(base, href.as_deref().unwrap_or_default()) {
+        // What marks a place on the page (`§`, `¶`, `#`) is nothing without the place.
+        None if matches!(words.as_str(), "" | "§" | "¶" | "#") => None,
+        None => Some(words.into()),
+        Some(url) => Some(format!("[{words}]({url})").into()),
+    }
+}
+
+/// `html` as Markdown, with links made absolute against `base`.
+async fn markdown(html: String, base: &Url) -> Result<String> {
     // Notion's initial HTML can convert to a nonempty title before any page blocks are present.
     ensure!(
         !html.contains(r#"<body class="notion-body">"#) || html.contains("notion-page-content"),
         "Notion content requires browser rendering"
     );
+    let base = base.clone();
     tokio::task::spawn_blocking(move || {
         let text = htmd::HtmlToMarkdown::builder()
             .skip_tags(vec![
@@ -669,14 +782,8 @@ async fn markdown(html: String) -> Result<String> {
                 (alt.chars().count() >= 12 && alt.contains(' '))
                     .then(|| format!("[image: {alt}]").into())
             })
-            // A link that showed only a picture has nothing left to show.
-            .add_handler(vec!["a"], |handlers: &dyn Handlers, link: &Element| {
-                let link = handlers.fallback(link)?;
-                let empty = link
-                    .content
-                    .strip_prefix('[')
-                    .is_some_and(|label| label.trim_start().starts_with("]("));
-                (!empty).then_some(link)
+            .add_handler(vec!["a"], move |handlers: &dyn Handlers, link: &Element| {
+                link_markdown(&base, handlers, link)
             })
             .build()
             .convert(html.as_str())?;
@@ -689,6 +796,7 @@ async fn markdown(html: String) -> Result<String> {
 mod tests {
     use super::{
         Reader, Unreadable, document, file_kind, is_answer, is_page, markdown, pdf_text, sniff,
+        window,
     };
     use axum::{
         Json, Router,
@@ -874,11 +982,11 @@ mod tests {
         let shell = r#"<html><head><title>Notion</title></head><body class="notion-body">
             <noscript>JavaScript must be enabled in order to use Notion.</noscript>
             <div id="notion-app"></div></body></html>"#;
-        assert!(markdown(shell.to_owned()).await.is_err());
+        assert!(markdown(shell.to_owned(), &base()).await.is_err());
 
         let page = r#"<main class="notion-frame"><h1>Tasks</h1>
             <div class="notion-page-content"><p>Keep a daily task list.</p></div></main>"#;
-        let result = markdown(page.to_owned()).await.unwrap();
+        let result = markdown(page.to_owned(), &base()).await.unwrap();
         assert!(result.contains("# Tasks"));
         assert!(result.contains("Keep a daily task list."));
     }
@@ -1033,6 +1141,99 @@ mod tests {
         assert_eq!(sniff(b"plain bytes"), None);
     }
 
+    fn base() -> Url {
+        Url::parse("https://example.com/docs/guide/").unwrap()
+    }
+
+    #[tokio::test]
+    async fn links_are_clean_and_absolute() {
+        let html = r##"<body><p>See <a href="/a?x=1&amp;y=2" title="A title">First
+            link</a>, <a href="../up/page.html#top">up</a>, <a href="javascript:void(0)">script</a>,
+            <a href="mailto:a@b.dev">mail</a>, <a href="#part">here</a>,
+            <a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Rust</a>,
+            <a href="//cdn.example.org/x">cdn</a> and <a href="/odd)">odd</a>.</p>
+            <a href="/story"><img src="/s.jpg" alt="FILE PHOTO: a long caption here"></a>
+            <a href="/blank">
+            </a>
+            <h2><a href="#x">§</a> Heading</h2></body>"##;
+        let text = markdown(html.to_owned(), &base()).await.unwrap();
+        for wanted in [
+            "[First link](https://example.com/a?x=1&y=2)",
+            "[up](https://example.com/docs/up/page.html#top)",
+            ", script,",
+            ", mail,",
+            ", here,",
+            "[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))",
+            "[cdn](https://cdn.example.org/x)",
+            "[odd](https://example.com/odd%29)",
+            "## Heading",
+        ] {
+            assert!(text.contains(wanted), "{wanted:?} is not in {text:?}");
+        }
+        // A picture, or nothing at all, is no link.
+        for unwanted in ["\\&", "&#10;", "A title", "story", "blank", "caption"] {
+            assert!(!text.contains(unwanted), "{unwanted:?} is in {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_is_read_in_windows() {
+        let page = "alpha\nbravo\ncharlie\ndelta\n";
+        assert_eq!(window(page, 0, None).unwrap(), page);
+        // A window ends where a line does, and says where the next begins.
+        assert_eq!(
+            window(page, 0, Some(15)).unwrap(),
+            "alpha\nbravo\n\n[Continue with offset 12 of 26.]"
+        );
+        assert_eq!(window(page, 12, Some(15)).unwrap(), "charlie\ndelta\n");
+        // Without a line break in its second half, it ends where it must.
+        assert_eq!(
+            window("abcdefghij\nk", 0, Some(5)).unwrap(),
+            "abcde\n\n[Continue with offset 5 of 12.]"
+        );
+        assert!(
+            window(page, 40, None)
+                .unwrap_err()
+                .to_string()
+                .contains("past the end")
+        );
+        assert!(window(page, 26, None).is_err());
+        assert!(
+            window(page, 0, Some(0))
+                .unwrap_err()
+                .to_string()
+                .contains("max_chars")
+        );
+        assert_eq!(window("", 0, Some(5)).unwrap(), "");
+    }
+
+    #[test]
+    fn windows_together_are_the_page() {
+        let page: String = (0..60)
+            .map(|i| format!("line {i} héllo wörld 日本語\n"))
+            .collect();
+        let chars: Vec<char> = page.chars().collect();
+        for size in [1, 7, 40, 100, 1000] {
+            let mut offset = 0;
+            loop {
+                let part = window(&page, offset, Some(size)).unwrap();
+                let Some((body, footer)) = part.split_once("\n\n[Continue with offset ") else {
+                    let rest: String = chars[offset..].iter().collect();
+                    assert_eq!(part, rest, "last window at {offset} of size {size}");
+                    break;
+                };
+                let next: usize = footer.split(' ').next().unwrap().parse().unwrap();
+                assert!(
+                    next > offset && next - offset <= size,
+                    "{offset} -> {next} by {size}"
+                );
+                let taken: String = chars[offset..next].iter().collect();
+                assert_eq!(body, taken.trim_end(), "window at {offset} of size {size}");
+                offset = next;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn pictures_stay_only_as_words_and_empty_links_go() {
         let html = r#"<body><a href="/"><img src="/logo.svg" alt="Logo"></a>
@@ -1040,8 +1241,8 @@ mod tests {
             <img src="/x.png" alt="A diagram of the three layers">
             <img src="/y.png" alt="icon"><img src="/z.png"></body>"#;
         assert_eq!(
-            markdown(html.to_owned()).await.unwrap(),
-            "Read [a link](/a) or this.\n\n[image: A diagram of the three layers]"
+            markdown(html.to_owned(), &base()).await.unwrap(),
+            "Read [a link](https://example.com/a) or this.\n\n[image: A diagram of the three layers]"
         );
     }
 

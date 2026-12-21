@@ -171,6 +171,10 @@ struct Search {
 #[serde(deny_unknown_fields)]
 struct Fetch {
     url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offset: Option<usize>,
 }
 #[tool_router]
 impl Mcp {
@@ -227,6 +231,7 @@ impl Mcp {
                     self.0.read_page(url.clone(), start + FETCH_WORK),
                 )
                 .await?;
+            let page = reader::window(&page, args.offset.unwrap_or(0), args.max_chars)?;
             Ok(CallToolResult::success(vec![ContentBlock::text(page)]))
         };
         let response = tokio::time::timeout(FETCH_DEADLINE, response)
