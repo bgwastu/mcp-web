@@ -251,11 +251,16 @@
     const mathTexts = holders.map(mathHolderText);
 
     const hidden = [];
-    // Google wraps some names inside a sentence in divs laid out as inline;
-    // Turndown treats every div as a block, so they become spans in the clone.
+    // Google wraps names and links inside a sentence in divs laid out as inline, or as
+    // `display: contents` so that their children join the line around them. Turndown
+    // treats every div as a block and would put each link on a line of its own, so these
+    // become spans in the clone.
     const inlineDivs = [];
-    const visit = (el, parentInline) => {
-      if (el.hasAttribute("data-gas-math")) return;
+    // Whether the element flows in its parent's line (true), breaks it like a block
+    // (false) or is not shown (null). A `contents` element has no box of its own, so it
+    // is only as inline as what it holds.
+    const visit = (el) => {
+      if (el.hasAttribute("data-gas-math")) return getComputedStyle(el).display.startsWith("inline");
       const style = getComputedStyle(el);
       if (
         style.display === "none" ||
@@ -263,14 +268,16 @@
         el.getAttribute("aria-hidden") === "true"
       ) {
         hidden.push(el);
-        return;
+        return null;
       }
+      const inside = [...el.children].map(visit);
       const inline =
-        style.display.startsWith("inline") || (style.display === "contents" && parentInline);
+        style.display.startsWith("inline") ||
+        (style.display === "contents" && inside.every((flow) => flow !== false));
       if (el.tagName === "DIV" && inline) inlineDivs.push(el);
-      for (const child of el.children) visit(child, inline);
+      return inline;
     };
-    for (const child of root.children) visit(child, false);
+    for (const child of root.children) visit(child);
     const wrapper =
       root.querySelector('[data-container-id="main-col"]')?.children[0] || root.children[0];
     hidden.push(...[...(wrapper?.children || [])].filter(isAnswerFooter));
