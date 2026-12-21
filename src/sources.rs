@@ -1,5 +1,6 @@
 use crate::reader::{Reader, Unreadable, bytes, json_body, list};
 use anyhow::{Context, Result, anyhow, ensure};
+use chrono::{DateTime, Utc};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -26,7 +27,7 @@ pub async fn read(r: &Reader, u: &Url) -> Result<Option<String>> {
         "reddit.com" | "www.reddit.com" | "old.reddit.com" | "new.reddit.com" | "np.reddit.com"
         | "m.reddit.com" | "redd.it" => reddit(r, host, &paths).await.map_err(|e| {
             // Reddit blocks direct reads, so scraping cannot recover from an archive failure.
-            if e.is::<Unreadable>() {
+            if e.is::<Unreadable>() || e.is::<Partial>() {
                 e
             } else {
                 Unreadable(format!("Reddit archive: {e:#}")).into()
@@ -98,31 +99,166 @@ async fn archive_from(
     }
     Err(failure)
 }
-fn comment(post: &str, c: &Value) -> String {
-    format!(
-        "[u/{}](https://www.reddit.com/comments/{post}/_/{}/) · {}",
-        val(c, "author"),
-        val(c, "id"),
-        val(c, "body")
-    )
+/// The archive has the post but not its replies, which a browser may still be able to read.
+#[derive(Debug)]
+pub struct Partial(pub String);
+impl std::fmt::Display for Partial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The archive has no replies to this thread yet")
+    }
 }
-fn thread(items: &Value, id: &str, depth: usize, lines: &mut Vec<String>) {
-    for node in list(items) {
+impl std::error::Error for Partial {}
+
+/// Replies asked of the archive, which gives a whole thread of a few hundred in one request.
+const REPLY_LIMIT: &str = "500";
+/// A safeguard, not a limit anyone should meet: how much to read of a thread is for the
+/// client to decide. Past it the lowest scored replies are left out, and counted.
+const REPLY_BUDGET: usize = 1_000_000;
+/// The archive keeps the 1 point and no comments a post had when it was collected, and
+/// takes days to correct them. Until then neither is shown.
+const SETTLING: i64 = 5 * 24 * 3600;
+
+/// A reply, flattened from the archive's tree in reading order.
+struct Reply {
+    author: String,
+    score: i64,
+    body: String,
+    parent: Option<usize>,
+    depth: usize,
+    /// Replies the archive left out of its tree.
+    hidden: u64,
+    linked: bool,
+}
+fn reply(c: &Value, parent: Option<usize>, depth: usize) -> Reply {
+    Reply {
+        author: val(c, "author").to_owned(),
+        score: c["score"].as_i64().unwrap_or(0),
+        body: val(c, "body").trim().to_owned(),
+        parent,
+        depth,
+        hidden: 0,
+        linked: false,
+    }
+}
+fn gone(body: &str) -> bool {
+    matches!(body, "[deleted]" | "[removed]")
+}
+/// Adds the tree's replies to `out`. Removed replies with no answers are dropped.
+fn flatten(
+    nodes: &Value,
+    parent: Option<usize>,
+    depth: usize,
+    out: &mut Vec<Reply>,
+    lost: &mut u64,
+) {
+    for node in list(nodes) {
         let c = &node["data"];
-        let indent = "  ".repeat(depth.min(12));
         if node["kind"] == "more" {
-            lines.push(format!("{indent}- {} more replies", c["count"]));
+            let count = c["count"].as_u64().unwrap_or(1);
+            match parent {
+                Some(p) => out[p].hidden += count,
+                None => *lost += count,
+            }
             continue;
         }
-        lines.push(format!("{indent}- {}", comment(id, c)));
+        let at = out.len();
+        out.push(reply(c, parent, depth));
         if depth < 30 {
-            thread(&c["replies"]["data"]["children"], id, depth + 1, lines);
+            flatten(
+                &c["replies"]["data"]["children"],
+                Some(at),
+                depth + 1,
+                out,
+                lost,
+            );
+        }
+        if out.len() == at + 1 && gone(&out[at].body) {
+            out.pop();
         }
     }
 }
+/// Which replies to show. When all do not fit the budget, the lowest scored go
+/// first, and a reply stays with the ones it answers.
+fn shown(replies: &[Reply], budget: usize) -> Vec<bool> {
+    let cost = |r: &Reply| r.body.chars().count() + r.author.len() + 12;
+    if replies.iter().map(cost).sum::<usize>() <= budget {
+        return vec![true; replies.len()];
+    }
+    let mut order: Vec<usize> = (0..replies.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(replies[i].score), replies[i].depth, i));
+    let mut keep = vec![false; replies.len()];
+    let mut used = 0;
+    for i in order {
+        let mut chain = Vec::new();
+        let mut at = Some(i);
+        while let Some(j) = at.filter(|&j| !keep[j]) {
+            chain.push(j);
+            at = replies[j].parent;
+        }
+        let added: usize = chain.iter().map(|&j| cost(&replies[j])).sum();
+        // A reply too long for what is left must not keep shorter ones out.
+        if used + added <= budget || used == 0 {
+            used += added;
+            for j in chain {
+                keep[j] = true;
+            }
+        }
+    }
+    keep
+}
+fn reply_lines(replies: &[Reply], keep: &[bool], scores: bool, mut lost: u64) -> Vec<String> {
+    let mut omitted: Vec<u64> = replies.iter().map(|r| r.hidden).collect();
+    for j in (0..replies.len()).rev() {
+        if !keep[j] {
+            match replies[j].parent {
+                Some(p) => omitted[p] += 1 + omitted[j],
+                None => lost += 1 + omitted[j],
+            }
+        }
+    }
+    // What is left out of a reply's answers is said after the last one shown.
+    fn close(open: &mut Vec<(usize, u64)>, depth: usize, lines: &mut Vec<String>) {
+        while let Some(&(at, left)) = open.last() {
+            if at < depth {
+                break;
+            }
+            open.pop();
+            if left > 0 {
+                lines.push(format!(
+                    "{}  [{left} more replies]",
+                    "  ".repeat(at.min(12))
+                ));
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    let mut open = Vec::new();
+    for (i, r) in replies.iter().enumerate().filter(|(i, _)| keep[*i]) {
+        close(&mut open, r.depth, &mut lines);
+        let indent = "  ".repeat(r.depth.min(12));
+        let score = if scores {
+            format!(" ({})", r.score)
+        } else {
+            String::new()
+        };
+        let linked = if r.linked { " (linked)" } else { "" };
+        let body = r.body.replace('\n', &format!("\n{indent}  "));
+        lines.push(format!("{indent}- u/{}{linked}{score}: {body}", r.author));
+        open.push((r.depth, omitted[i]));
+    }
+    close(&mut open, 0, &mut lines);
+    if lost > 0 {
+        lines.push(format!("[{lost} more comments]"));
+    }
+    lines
+}
 #[derive(Debug, PartialEq)]
 enum Target<'a> {
-    Post { id: &'a str, reply: Option<&'a str> },
+    Post {
+        id: &'a str,
+        reply: Option<&'a str>,
+    },
+    /// A subreddit's newest posts.
     Listing(&'a str),
     Share,
     Other,
@@ -166,88 +302,164 @@ fn target<'a>(host: &str, path: &[&'a str]) -> Target<'a> {
         Target::Other
     }
 }
+/// The thread a share link leads to, from the path the archive resolved it to.
+fn resolved(path: &str) -> Option<(String, Option<String>)> {
+    let path = path.split(['?', '#']).next()?;
+    let segments: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match target("www.reddit.com", &segments) {
+        Target::Post { id, reply } => Some((id.to_owned(), reply.map(str::to_owned))),
+        _ => None,
+    }
+}
+fn cannot(what: &str) -> anyhow::Error {
+    Unreadable(format!(
+        "{what} cannot be read here. Reddit threads, share links and a subreddit's newest posts can."
+    ))
+    .into()
+}
 async fn reddit(r: &Reader, host: &str, path: &[&str]) -> Result<Option<String>> {
-    let (id, reply) = match target(host, path) {
-        Target::Post { id, reply } => (id, reply),
+    match target(host, path) {
+        Target::Post { id, reply } => thread(r, id, reply).await.map(Some),
+        Target::Share => {
+            let link = format!("/{}", path.join("/"));
+            let found = archive(r, "short_links", &[("paths", link.as_str())]).await?;
+            let to = found.get(0).map(|f| val(f, "resolved_path"));
+            let (id, reply) = to
+                .and_then(resolved)
+                .ok_or_else(|| Unreadable("This share link is not in the archive.".into()))?;
+            thread(r, &id, reply.as_deref()).await.map(Some)
+        }
         Target::Listing(subreddit) => {
             let posts = archive(
                 r,
                 "posts/search",
-                &[("subreddit", subreddit), ("limit", "15"), ("sort", "desc")],
+                &[("subreddit", subreddit), ("limit", "25"), ("sort", "desc")],
             )
             .await?;
-            return Ok(Some(format!(
-                "# r/{subreddit}\n\n{}",
-                list(&posts)
-                    .iter()
-                    .map(|p| format!(
-                        "- [{}](https://www.reddit.com/comments/{}/)",
-                        val(p, "title"),
-                        val(p, "id")
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )));
+            // The archive runs days behind, so each post says when it was made.
+            let lines = list(&posts).iter().map(|p| {
+                format!(
+                    "- [{}](https://www.reddit.com/comments/{}/) · {}{}",
+                    val(p, "title"),
+                    val(p, "id"),
+                    date(p),
+                    counts(p)
+                )
+            });
+            Ok(Some(format!(
+                "# r/{subreddit}: latest archived posts\n\n{}",
+                lines.collect::<Vec<_>>().join("\n")
+            )))
         }
-        Target::Share => {
-            return Err(Unreadable(
-                "Reddit share links cannot be read. Open the link in a browser and use the full /comments/ URL instead.".into(),
-            )
-            .into());
-        }
-        Target::Other => return Ok(None),
+        Target::Other => Err(cannot("This Reddit page")),
+    }
+}
+/// Whether the archive's score and comment count for a post are real yet.
+fn settled(post: &Value) -> bool {
+    Utc::now().timestamp() - post["created_utc"].as_i64().unwrap_or(0) >= SETTLING
+}
+fn date(post: &Value) -> String {
+    DateTime::from_timestamp(post["created_utc"].as_i64().unwrap_or(0), 0)
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+/// ` · 17 points · 58 comments` once the archive has the real numbers.
+fn counts(post: &Value) -> String {
+    let count = |n: &Value, noun: &str| {
+        let n = n.as_i64().unwrap_or(0);
+        format!(" · {n} {noun}{}", if n == 1 { "" } else { "s" })
     };
-    let post_args = [("ids", id)];
-    let replies = async {
-        if let Some(cid) = reply {
-            let c = archive(r, "comments/ids", &[("ids", cid)]).await?;
-            let c = c.get(0).context("Linked reply unavailable")?;
-            let mut parts = vec![format!("**Linked reply**\n{}", comment(id, c))];
-            let mut p = val(c, "parent_id").to_owned();
-            let mut parents = Vec::new();
-            for _ in 0..8 {
-                let Some(parent) = p.strip_prefix("t1_") else {
-                    break;
-                };
-                let data = archive(r, "comments/ids", &[("ids", parent)]).await?;
-                let Some(pc) = data.get(0) else { break };
-                parents.push(comment(id, pc));
-                p = val(pc, "parent_id").to_owned();
-            }
-            parents.reverse();
-            parts.extend(parents);
-            let kids = archive(
-                r,
-                "comments/tree",
-                &[("link_id", id), ("parent_id", cid), ("limit", "30")],
-            )
-            .await?;
-            thread(&kids, id, 0, &mut parts);
-            Ok::<_, anyhow::Error>(parts)
-        } else {
-            let data = archive(r, "comments/tree", &[("link_id", id), ("limit", "60")]).await?;
-            let mut v = Vec::new();
-            thread(&data, id, 0, &mut v);
-            Ok(v)
-        }
-    };
-    let (posts, lines) = tokio::try_join!(archive(r, "posts/ids", &post_args), replies)?;
-    let Some(p) = posts.get(0) else {
-        return Ok(None);
-    };
-    let discussion = if lines.is_empty() {
-        "No archived replies.".into()
-    } else {
-        lines.join("\n")
-    };
-    Ok(Some(format!(
-        "# {}\n\n[Thread](https://www.reddit.com/comments/{id}/) · u/{}\n\n{}\n\n{}\n\n{}",
+    if !settled(post) {
+        return String::new();
+    }
+    count(&post["score"], "point") + &count(&post["num_comments"], "comment")
+}
+fn header(p: &Value) -> String {
+    let mut text = format!(
+        "# {}\nr/{} · u/{} · {}{}",
         val(p, "title"),
+        val(p, "subreddit"),
         val(p, "author"),
-        val(p, "selftext"),
-        val(p, "url"),
-        discussion
-    )))
+        date(p),
+        counts(p)
+    );
+    let body = val(p, "selftext").trim();
+    if !body.is_empty() && !gone(body) {
+        text.push_str(&format!("\n\n{body}"));
+    }
+    if p["is_self"] == false {
+        text.push_str(&format!("\n\n{}", val(p, "url")));
+    }
+    text
+}
+/// The replies of a thread, or the one a link names with what it answers and what answers it.
+async fn fetch_replies(r: &Reader, id: &str, linked: Option<&str>) -> Result<(Vec<Reply>, u64)> {
+    let mut out = Vec::new();
+    let mut lost = 0;
+    let Some(cid) = linked else {
+        let tree = archive(
+            r,
+            "comments/tree",
+            &[("link_id", id), ("limit", REPLY_LIMIT)],
+        )
+        .await?;
+        flatten(&tree, None, 0, &mut out, &mut lost);
+        return Ok((out, lost));
+    };
+    let found = archive(r, "comments/ids", &[("ids", cid)]).await?;
+    let c = found
+        .get(0)
+        .context("The linked reply is not in the archive")?;
+    // What it answers, oldest first.
+    let mut above = Vec::new();
+    let mut parent = val(c, "parent_id").to_owned();
+    for _ in 0..8 {
+        let Some(pid) = parent.strip_prefix("t1_") else {
+            break;
+        };
+        let data = archive(r, "comments/ids", &[("ids", pid)]).await?;
+        let Some(p) = data.get(0) else { break };
+        above.push(p.clone());
+        parent = val(p, "parent_id").to_owned();
+    }
+    above.reverse();
+    for (depth, p) in above.iter().enumerate() {
+        out.push(reply(p, depth.checked_sub(1), depth));
+    }
+    let at = out.len();
+    let mut mine = reply(c, at.checked_sub(1), at);
+    mine.linked = true;
+    out.push(mine);
+    let kids = archive(
+        r,
+        "comments/tree",
+        &[("link_id", id), ("parent_id", cid), ("limit", REPLY_LIMIT)],
+    )
+    .await?;
+    flatten(&kids, Some(at), at + 1, &mut out, &mut lost);
+    Ok((out, lost))
+}
+async fn thread(r: &Reader, id: &str, linked: Option<&str>) -> Result<String> {
+    let wanted = [("ids", id)];
+    let (posts, (replies, lost)) = tokio::try_join!(
+        archive(r, "posts/ids", &wanted),
+        fetch_replies(r, id, linked)
+    )?;
+    let post = posts
+        .get(0)
+        .ok_or_else(|| anyhow!("The archive does not have this thread"))?;
+    let mut text = header(post);
+    if replies.is_empty() && lost == 0 {
+        // Fresh threads have replies the archive has not collected yet.
+        if !settled(post) || post["num_comments"].as_i64().unwrap_or(0) > 0 {
+            return Err(Partial(text).into());
+        }
+        text.push_str("\n\nNo comments.");
+        return Ok(text);
+    }
+    let keep = shown(&replies, REPLY_BUDGET);
+    let lines = reply_lines(&replies, &keep, settled(post), lost);
+    Ok(format!("{text}\n\n{}", lines.join("\n")))
 }
 fn listing(v: &Value) -> String {
     list(v)
@@ -526,12 +738,109 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn share_link_is_reported_without_a_lookup() {
-        let reader = Reader::new().unwrap();
-        let link = Url::parse("https://www.reddit.com/r/rust/s/AbCdEf").unwrap();
-        let error = read(&reader, &link).await.unwrap_err();
+    #[test]
+    fn share_links_lead_to_their_thread() {
+        let resolved_to = |path| resolved(path);
+        assert_eq!(
+            resolved_to("/r/rust/comments/1hy0fza/comment/m6g6z6n/?context=3&share_id=x"),
+            Some(("1hy0fza".to_owned(), Some("m6g6z6n".to_owned())))
+        );
+        assert_eq!(
+            resolved_to("/r/rust/comments/1hy0fza/some_title/"),
+            Some(("1hy0fza".to_owned(), None))
+        );
+        assert_eq!(resolved_to("/r/rust/"), None);
+        assert_eq!(resolved_to(""), None);
+    }
+
+    #[test]
+    fn pages_that_cannot_be_read_say_so_at_once() {
+        let error = cannot("This Reddit page");
         assert!(error.is::<Unreadable>());
-        assert!(error.to_string().contains("share links"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("This Reddit page cannot be read here.")
+        );
+    }
+
+    fn tree() -> Value {
+        json!([
+            {"kind":"t1","data":{"author":"a","score":50,"body":"Top comment","replies":{"data":{"children":[
+                {"kind":"t1","data":{"author":"b","score":5,"body":"A reply\nover two lines","replies":""}},
+                {"kind":"t1","data":{"author":"c","score":1,"body":"[removed]","replies":""}},
+                {"kind":"more","data":{"count":3}}
+            ]}}}},
+            {"kind":"t1","data":{"author":"d","score":9,"body":"Second","replies":""}},
+            {"kind":"more","data":{"count":7}}
+        ])
+    }
+    fn flat() -> (Vec<Reply>, u64) {
+        let (mut out, mut lost) = (Vec::new(), 0);
+        flatten(&tree(), None, 0, &mut out, &mut lost);
+        (out, lost)
+    }
+
+    #[test]
+    fn replies_are_compact_lines() {
+        let (replies, lost) = flat();
+        // The removed reply with no answers is gone, and stubs are counted.
+        assert_eq!(
+            replies
+                .iter()
+                .map(|r| r.author.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "d"]
+        );
+        assert_eq!((replies[0].hidden, lost), (3, 7));
+        let keep = shown(&replies, REPLY_BUDGET);
+        assert_eq!(
+            reply_lines(&replies, &keep, true, lost).join("\n"),
+            "- u/a (50): Top comment\n  - u/b (5): A reply\n    over two lines\n  [3 more replies]\n- u/d (9): Second\n[7 more comments]"
+        );
+        // Scores mean nothing for a day and a half, so they are left out.
+        let lines = reply_lines(&replies, &keep, false, 0);
+        assert_eq!(lines[0], "- u/a: Top comment");
+    }
+
+    #[test]
+    fn a_long_thread_loses_its_lowest_scored_replies() {
+        let (replies, lost) = flat();
+        // Room for two of the three: the second comment outscores the reply, so the reply goes
+        // and its parent says how many answers were left out, the ones it had and this one.
+        let keep = shown(&replies, 50);
+        assert_eq!(keep, [true, false, true]);
+        assert_eq!(
+            reply_lines(&replies, &keep, true, lost).join("\n"),
+            "- u/a (50): Top comment\n  [4 more replies]\n- u/d (9): Second\n[7 more comments]"
+        );
+
+        // Something is always shown, even when the first reply alone is over the budget.
+        assert_eq!(shown(&replies, 1), [true, false, false]);
+
+        // A reply that is shown brings the comments it answers.
+        let mut deep = replies;
+        deep[0].score = 0;
+        deep[1].score = 99;
+        assert_eq!(shown(&deep, 1), [true, true, false]);
+    }
+
+    #[test]
+    fn a_thread_starts_with_its_facts() {
+        let old = json!({"title":"Why","subreddit":"rust","author":"x","created_utc":1_700_000_000,
+            "score":121,"num_comments":99,"selftext":"Body text","is_self":true,"url":"https://www.reddit.com/r/rust/comments/a/"});
+        assert_eq!(
+            header(&old),
+            "# Why\nr/rust · u/x · 2023-11-14 · 121 points · 99 comments\n\nBody text"
+        );
+        let fresh = json!({"title":"New","subreddit":"rust","author":"y","created_utc":Utc::now().timestamp(),
+            "score":1,"num_comments":0,"selftext":"[removed]","is_self":false,"url":"https://example.com/a"});
+        let text = header(&fresh);
+        assert!(text.starts_with("# New\nr/rust · u/y · "), "{text}");
+        assert!(
+            !text.contains("points") && !text.contains("[removed]"),
+            "{text}"
+        );
+        assert!(text.ends_with("\n\nhttps://example.com/a"), "{text}");
     }
 }

@@ -93,13 +93,17 @@ impl App {
         let archive = tokio::time::timeout(ARCHIVE_WAIT, self.reader.read(url, deadline))
             .await
             .unwrap_or_else(|_| Err(anyhow!("The Reddit archive took too long")));
-        match archive {
+        let failure = match archive {
+            Ok(page) => return Ok(page),
+            Err(failure) => failure,
+        };
+        match self.nodes.reddit(&post, reply.as_deref()).await {
             Ok(page) => Ok(page),
-            Err(failure) => self
-                .nodes
-                .reddit(&post, reply.as_deref())
-                .await
-                .map_err(|browser| anyhow!("{failure}. In a browser: {browser:#}")),
+            Err(browser) => match failure.downcast_ref::<sources::Partial>() {
+                // The post alone is better than nothing.
+                Some(sources::Partial(text)) => Ok(text.clone()),
+                None => Err(anyhow!("{failure}. In a browser: {browser:#}")),
+            },
         }
     }
 }

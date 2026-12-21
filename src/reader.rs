@@ -254,7 +254,12 @@ impl Reader {
         }
         Ok(())
     }
-    pub async fn plain(&self, mut url: Url) -> Result<String> {
+    pub async fn plain(&self, url: Url) -> Result<String> {
+        Ok(self.plain_page(url).await?.0)
+    }
+    /// The page as text, and whether that text can be taken as it is: a file or plain
+    /// data always can, while a page converted from HTML may be an empty shell.
+    async fn plain_page(&self, mut url: Url) -> Result<(String, bool)> {
         for _ in 0..6 {
             Self::validate(&url).await?;
             let res = self
@@ -303,16 +308,16 @@ impl Reader {
             )
             .await?;
             if let Some(ext) = kind.or_else(|| sniff(&body).filter(|_| generic)) {
-                return document(ext, body).await;
+                return Ok((document(ext, body).await?, true));
             }
             if generic {
                 return Err(unsupported(&mime));
             }
             let raw = String::from_utf8_lossy(&body).into_owned();
             if !mime.contains("html") {
-                return Ok(raw);
+                return Ok((raw, true));
             }
-            return markdown(raw).await;
+            return Ok((markdown(raw).await?, false));
         }
         bail!("Too many redirects")
     }
@@ -421,22 +426,31 @@ impl Reader {
         // Source readers only call fixed API hosts, so they must not depend on resolving the page's own host.
         match sources::read(self, &u).await {
             Ok(Some(s)) if !s.trim().is_empty() => return Ok(s),
-            Err(e) if e.is::<Unreadable>() => return Err(e),
+            Err(e) if e.is::<Unreadable>() || e.is::<sources::Partial>() => return Err(e),
             _ => {}
         }
         Self::validate(&u).await?;
         let plain = tokio::time::timeout(
             time_left(deadline).min(Duration::from_secs(25)),
-            self.plain(u.clone()),
+            self.plain_page(u.clone()),
         )
         .await
         .unwrap_or_else(|_| Err(anyhow!("The page took too long to answer")));
-        match &plain {
-            Ok(text) if is_answer(text) => return plain,
-            Err(e) if e.is::<Unreadable>() => return plain,
-            _ => {}
+        let thin = match plain {
+            Ok((text, true)) => return Ok(text),
+            Ok((text, false)) if is_answer(&text) => return Ok(text),
+            Err(e) if e.is::<Unreadable>() => return Err(e),
+            Ok((text, false)) => Some(text),
+            Err(_) => None,
+        };
+        match self.rendered(&u, deadline).await {
+            Ok(text) => Ok(text),
+            // A short page the browser could not improve on may be all there is.
+            Err(e) => match thin {
+                Some(text) if is_page(&text) => Ok(text),
+                _ => Err(e),
+            },
         }
-        self.rendered(&u, deadline).await
     }
 }
 fn time_left(deadline: Instant) -> Duration {
@@ -460,13 +474,16 @@ async fn open_failure(response: Response) -> anyhow::Error {
 const FILE_LIMIT: usize = 15_000_000;
 /// The converted text is cut here, so a huge spreadsheet cannot fill the response or the cache.
 const TEXT_LIMIT: usize = 1_000_000;
-const NOTICE: &str = "For more full experience, download and see the ";
+/// Less than this of text from an HTML page is probably a shell that a browser fills in.
+const THIN: usize = 200;
 
-/// A short page that talks about JavaScript is probably a "turn it on" shell, unlike a converted file.
+/// Whether the text of an HTML page is the page.
 fn is_answer(text: &str) -> bool {
-    text.starts_with(NOTICE)
-        || (!text.trim().is_empty()
-            && (text.len() >= 350 || !text.to_lowercase().contains("javascript")))
+    text.chars().count() >= THIN
+}
+/// A short text that is still a page: it has something to say, and does not ask for JavaScript.
+fn is_page(text: &str) -> bool {
+    text.chars().count() >= 60 && !text.to_lowercase().contains("javascript")
 }
 fn is_generic(mime: &str) -> bool {
     mime.is_empty()
@@ -521,7 +538,7 @@ fn sniff(body: &[u8]) -> Option<&'static str> {
         None
     }
 }
-/// A file as text, led by a note so the reader knows the conversion drops layout and media.
+/// A file as text.
 async fn document(ext: &'static str, body: Vec<u8>) -> Result<String> {
     let mut text = if ext == "pdf" {
         pdf_text(body).await?
@@ -536,7 +553,7 @@ async fn document(ext: &'static str, body: Vec<u8>) -> Result<String> {
         text.truncate(end);
         text.push_str("\n\n[The rest of this file is not shown.]");
     }
-    Ok(format!("{NOTICE}{ext} by yourself.\n\n{text}"))
+    Ok(text)
 }
 async fn convert(ext: &'static str, body: Vec<u8>) -> Result<String> {
     // A hostile file can stall the parser, which cannot be stopped, so only the wait is bounded.
@@ -590,19 +607,80 @@ async fn pdf_text(body: Vec<u8>) -> Result<String> {
     }
     Ok(text.to_owned())
 }
+/// Links to a place on the same page (`[§](#examples)`, `[name](#method.name)`) lead
+/// nowhere once the page is text, so only their words stay.
+pub fn without_anchors(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(found) = rest.find("](#") {
+        let line = rest[..found].rfind('\n').map_or(0, |i| i + 1);
+        let open = rest[line..found].rfind('[').map(|i| line + i);
+        let close = rest[found..]
+            .find([')', ' ', '\n'])
+            .map(|i| found + i)
+            .filter(|&i| rest.as_bytes()[i] == b')');
+        match (open, close) {
+            (Some(open), Some(close))
+                if !rest[open + 1..found].contains(']') && !rest[..open].ends_with('!') =>
+            {
+                out.push_str(&rest[..open]);
+                let label = &rest[open + 1..found];
+                let after = &rest[close + 1..];
+                if label.is_empty() || label == "§" {
+                    // Nothing is left of the link, so the space after it goes too.
+                    let at_start = out.is_empty() || out.ends_with([' ', '\n']);
+                    rest = if at_start {
+                        after.strip_prefix(' ').unwrap_or(after)
+                    } else {
+                        after
+                    };
+                } else {
+                    out.push_str(label);
+                    rest = after;
+                }
+            }
+            _ => {
+                out.push_str(&rest[..found + 3]);
+                rest = &rest[found + 3..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 async fn markdown(html: String) -> Result<String> {
+    use htmd::element_handler::{Element, Handlers};
     // Notion's initial HTML can convert to a nonempty title before any page blocks are present.
     ensure!(
         !html.contains(r#"<body class="notion-body">"#) || html.contains("notion-page-content"),
         "Notion content requires browser rendering"
     );
     tokio::task::spawn_blocking(move || {
-        Ok(htmd::HtmlToMarkdown::builder()
+        let text = htmd::HtmlToMarkdown::builder()
             .skip_tags(vec![
-                "script", "style", "noscript", "nav", "svg", "template", "iframe",
+                "script", "style", "noscript", "nav", "svg", "template", "iframe", "footer",
+                "aside", "button", "dialog",
             ])
+            // Pictures cannot be seen here. What one says in words stays; where it is does not.
+            .add_handler(vec!["img"], |_: &dyn Handlers, image: &Element| {
+                let alt = image.node.attr("alt")?;
+                let alt = alt.split_whitespace().collect::<Vec<_>>().join(" ");
+                (alt.chars().count() >= 12 && alt.contains(' '))
+                    .then(|| format!("[image: {alt}]").into())
+            })
+            // A link that showed only a picture has nothing left to show.
+            .add_handler(vec!["a"], |handlers: &dyn Handlers, link: &Element| {
+                let link = handlers.fallback(link)?;
+                let empty = link
+                    .content
+                    .strip_prefix('[')
+                    .is_some_and(|label| label.trim_start().starts_with("]("));
+                (!empty).then_some(link)
+            })
             .build()
-            .convert(html.as_str())?)
+            .convert(html.as_str())?;
+        Ok(without_anchors(&text))
     })
     .await?
 }
@@ -610,7 +688,7 @@ async fn markdown(html: String) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        NOTICE, Reader, Unreadable, document, file_kind, is_answer, markdown, pdf_text, sniff,
+        Reader, Unreadable, document, file_kind, is_answer, is_page, markdown, pdf_text, sniff,
     };
     use axum::{
         Json, Router,
@@ -783,11 +861,12 @@ mod tests {
 
     #[tokio::test]
     async fn source_readers_run_before_the_dns_check() {
-        // A share link is answered by the Reddit reader, so no lookup of reddit.com happens.
+        // A Reddit page the archive cannot give is refused by the Reddit reader, so no lookup
+        // of reddit.com happens, and no browser waits on a page that blocks it.
         let reader = Reader::new().unwrap();
-        let link = Url::parse("https://www.reddit.com/r/rust/s/AbCdEf").unwrap();
-        let error = reader.read(link, soon()).await.unwrap_err().to_string();
-        assert!(error.contains("share links"), "{error}");
+        let page = Url::parse("https://www.reddit.com/r/rust/top/?t=week").unwrap();
+        let error = reader.read(page, soon()).await.unwrap_err().to_string();
+        assert!(error.contains("cannot be read here"), "{error}");
     }
 
     #[tokio::test]
@@ -866,27 +945,16 @@ mod tests {
     const NOTEBOOK: &str = r##"{"cells":[{"cell_type":"markdown","metadata":{},"source":["# Analysis"]},{"cell_type":"code","metadata":{},"source":["print(1)"],"outputs":[],"execution_count":null}],"metadata":{},"nbformat":4,"nbformat_minor":5}"##;
 
     #[tokio::test]
-    async fn documents_are_converted_behind_a_notice() {
+    async fn documents_are_converted_without_a_note() {
         let word = document("docx", docx("Quarterly report")).await.unwrap();
-        assert_eq!(
-            word,
-            "For more full experience, download and see the docx by yourself.\n\nQuarterly report"
-        );
+        assert_eq!(word, "Quarterly report");
 
         let sheet = document("xlsx", xlsx()).await.unwrap();
-        assert!(
-            sheet.starts_with(&format!("{NOTICE}xlsx by yourself.")),
-            "{sheet}"
-        );
         for cell in ["Totals", "Region", "Sales", "North", "42"] {
             assert!(sheet.contains(cell), "{cell} missing from {sheet}");
         }
 
         let deck = document("pptx", pptx()).await.unwrap();
-        assert!(
-            deck.starts_with(&format!("{NOTICE}pptx by yourself.")),
-            "{deck}"
-        );
         assert!(deck.contains("Launch plan"), "{deck}");
 
         let notebook = document("ipynb", NOTEBOOK.as_bytes().to_vec())
@@ -895,10 +963,7 @@ mod tests {
         assert!(notebook.contains("# Analysis") && notebook.contains("print(1)"));
 
         let pdf = document("pdf", pdf("Quarterly report")).await.unwrap();
-        assert_eq!(
-            pdf,
-            "For more full experience, download and see the pdf by yourself.\n\nQuarterly report"
-        );
+        assert_eq!(pdf, "Quarterly report");
     }
 
     #[tokio::test]
@@ -968,12 +1033,79 @@ mod tests {
         assert_eq!(sniff(b"plain bytes"), None);
     }
 
+    #[tokio::test]
+    async fn pictures_stay_only_as_words_and_empty_links_go() {
+        let html = r#"<body><a href="/"><img src="/logo.svg" alt="Logo"></a>
+            <p>Read <a href="/a">a link</a> or <a href="/b"><img src="/b.png" alt=""></a> this.</p>
+            <img src="/x.png" alt="A diagram of the three layers">
+            <img src="/y.png" alt="icon"><img src="/z.png"></body>"#;
+        assert_eq!(
+            markdown(html.to_owned()).await.unwrap(),
+            "Read [a link](/a) or this.\n\n[image: A diagram of the three layers]"
+        );
+    }
+
     #[test]
-    fn converted_files_are_never_mistaken_for_javascript_shells() {
-        let shell = "Please enable JavaScript to view this page.";
-        assert!(!is_answer(shell));
+    fn links_within_the_page_keep_only_their_words() {
+        use super::without_anchors;
+        assert_eq!(without_anchors("## [§](#examples) Examples"), "## Examples");
+        assert_eq!(
+            without_anchors("#### pub fn [worker_threads](#method.worker_threads) (&mut self)"),
+            "#### pub fn worker_threads (&mut self)"
+        );
+        assert_eq!(
+            without_anchors("see [the docs](#docs) and [more](https://x.dev/#a) or [](#x) here"),
+            "see the docs and [more](https://x.dev/#a) or here"
+        );
+        // What is not a plain anchor link is left as it is.
+        for text in [
+            "![img](#x)",
+            "[a](#b",
+            "[a]b](#x)",
+            "[a](#b \"title\")",
+            "no links",
+            "",
+        ] {
+            assert_eq!(without_anchors(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn no_text_makes_anchor_cleaning_panic() {
+        use super::without_anchors;
+        let parts = [
+            "[", "]", "(", ")", "#", "](#", "§", "é", "🙂", " ", "\n", "!", "x", "](", "\"",
+        ];
+        let mut seed = 11u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..20_000 {
+            let text: String = (0..next() % 16)
+                .map(|_| parts[next() % parts.len()])
+                .collect();
+            let cleaned = without_anchors(&text);
+            assert!(cleaned.len() <= text.len(), "{text:?} -> {cleaned:?}");
+        }
+    }
+
+    #[test]
+    fn a_thin_page_is_not_taken_for_the_page() {
+        // Reddit's listing pages came back as the one word "Reddit" and counted as read.
+        assert!(!is_answer("Reddit"));
+        assert!(!is_answer("Please enable JavaScript to view this page."));
         assert!(!is_answer("  \n"));
-        assert!(is_answer(&format!("{NOTICE}docx by yourself.\n\n{shell}")));
-        assert!(is_answer("A short page about rust."));
+        assert!(is_answer(&"A page about rust. ".repeat(12)));
+        // When the browser cannot do better, a short page that says something is still a page.
+        assert!(is_page(
+            "A short page about rust, with a few words to say about the language."
+        ));
+        assert!(!is_page("Reddit"));
+        assert!(!is_page(
+            "Please enable JavaScript to view this page. It cannot be shown without it."
+        ));
     }
 }
