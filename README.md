@@ -8,23 +8,32 @@ A small Rust MCP server for web search and reading public pages. Search is answe
 
 ## Tools
 
-- `search` takes a question. When a browser is connected it returns the Google AI Mode answer and its sources. Otherwise it returns page excerpts from Parallel. Every result names which one answered.
+- `search` takes a question. When a browser is connected it returns the Google AI Mode answer with numbered source links. Otherwise it returns page excerpts from Parallel. The result says nothing about which answered; the request history in the dashboard does.
 - `fetch` takes a public URL and returns Markdown for web pages and supported documents (PDF, DOCX, XLSX, XLS, PPTX and IPYNB).
 
 Google answers are cached for six hours and pages for 30 minutes, in SQLite, so they survive restarts. Parallel results and failures are not cached.
 
 ## Browsers
 
-Any number of browsers can connect to the server with the extension in [`extension/`](extension). Each search goes to the least busy one, in a hidden frame: no tab or window opens. Parallel answers instead when:
+Any number of browsers can connect to the server with the extension in [`extension/`](extension). A browser is asked one question at a time, a few seconds after the last, in a hidden frame: no tab or window opens. Each question ends with a request to research thoroughly and to be objective, not agreeable (`ANSWER_STYLE` in `src/search.rs`), which is why an answer can take a while.
+
+A search waits for a browser that is busy or resting, up to 4 minutes, rather than fall back at once. While it waits, the server sends a notification every 20 seconds, which keeps a proxy such as Cloudflare from cutting the reply after 100 seconds of silence. Set your MCP client's tool timeout to 6 minutes or more: that is the longest a search takes before Parallel answers. A client that gives up sooner also cancels the browser's work.
+
+Parallel answers instead when:
 
 - no browser is connected,
-- a browser does not confirm a search within 3 seconds (a sleeping laptop),
-- Google shows a CAPTCHA or a usage limit (that browser then rests for 30 minutes or 6 hours), or
-- no browser has a finished answer in time.
+- every browser rests for longer than the search can wait (a usage limit rests one for 6 hours),
+- a browser does not confirm a question within 3 seconds (a sleeping laptop),
+- three questions in a row fail: a CAPTCHA, only a list of web results, or no finished answer within 90 seconds, or
+- Google answers without citing a site the question asked for.
+
+After a CAPTCHA a browser rests for a minute, then twice as long after each one in a row, up to 30 minutes, and the search that met it waits out the rest and asks again. Its next answer from Google, or solving the CAPTCHA, ends the rest: the extension icon shows `!` and its popup has a **Solve it** button, and a search that is waiting goes on at once.
+
+Search operators are what make Google doubt a browser: 41% of the searches with `site:` met a CAPTCHA in a week of use, against 3% of those without. So operators are turned into words before Google gets the question (`site:docs.rs tokio` asks for `docs.rs tokio`), and Parallel gets them as source settings.
 
 The extension connects out to the server over a WebSocket, so the browser needs no open port.
 
-`fetch` reads Reddit threads from the [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive. When that fails, a connected browser loads the thread in a hidden frame, without your Reddit cookies, and returns the comments the page shows, which can be fewer than the whole thread.
+`fetch` reads Reddit threads, comment links, share links and a subreddit's latest posts from the [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive, whole thread at once. The archive runs days behind and keeps a post's first score until it catches up, so scores are shown only for posts over five days old. A thread it does not have yet is loaded by a connected browser in a hidden frame, without your Reddit cookies, which returns the comments the page shows, often fewer than the whole thread.
 
 ### Install or update manually
 
@@ -39,7 +48,7 @@ To update, replace the contents of the same folder with the new release, then cl
 ## Run
 
 1. Get a [Parallel API key](https://platform.parallel.ai).
-2. Set `PARALLEL_API_KEY` and a long random `MCP_AUTH_TOKEN` in `.env`.
+2. Set `PARALLEL_API_KEY` and a long random `MCP_AUTH_TOKEN` in `.env`. Set `GITHUB_TOKEN` too if you read GitHub often: without it the API's shared limit blocks `fetch` from busy addresses.
 3. Run `docker compose pull && docker compose up -d --no-build`, then point your reverse proxy to port 3000 and set `MCP_ALLOWED_HOSTS` to your host name. The proxy must pass WebSockets on `/ext`.
 
 `MCP_AUTH_TOKEN` is the only secret you handle: MCP clients send it to `/mcp` as a bearer token, you sign in to the dashboard at `/` with it, and connected browsers use it. Changing it disconnects them all until they are connected again.
