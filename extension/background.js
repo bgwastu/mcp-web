@@ -10,6 +10,7 @@ let ping = null;
 let retry = null;
 let delay = 1000;
 let state = "disconnected"; // disconnected | connecting | connected | unauthorized
+let googleJob = null; // Only one Google search can run alongside Reddit reads.
 const jobs = new Map(); // job id -> timeout
 
 const settings = () => chrome.storage.local.get(["server", "token", "id", "name", "rejected"]);
@@ -44,6 +45,7 @@ async function connect() {
       delay = 1000;
     } else if (message.type === "search") {
       const query = new URLSearchParams({ q: message.query, udm: "50", hl: "en" });
+      googleJob = message.job;
       open(message.job, `https://www.google.com/search?${query}#_oq=${message.job}`);
     } else if (message.type === "reddit") {
       // Only ids are accepted, so the server cannot send this browser anywhere else.
@@ -156,6 +158,7 @@ async function open(job, url) {
 }
 
 function close(job) {
+  if (googleJob === job) googleJob = null;
   clearTimeout(jobs.get(job));
   if (!jobs.delete(job)) return;
   chrome.runtime.sendMessage({ target: "offscreen", type: "CLOSE_FRAME", key: String(job) }).catch(() => {});
@@ -206,15 +209,18 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || message?.target === "offscreen") return;
   if (message.type === "ANSWER") {
-    if (message.error === "captcha") {
+    // Google can drop the URL fragment on the way to a CAPTCHA.
+    const captcha = message.error === "captcha";
+    const job = message.key ? Number(message.key) : captcha ? googleJob : null;
+    if (!jobs.has(job)) return;
+    if (captcha) {
+      if (job !== googleJob) return;
       const page = sorryPage(message.url);
       if (page) waitForCaptcha(page);
-    } else if (!message.error) {
+    } else if (job === googleJob && !message.error) {
       waitForCaptcha(null);
     }
-    // A CAPTCHA page may have lost the job number; it blocks every search anyway.
-    if (message.key) finish(Number(message.key), message);
-    else for (const job of [...jobs.keys()]) finish(job, message);
+    finish(job, message);
     return;
   }
   // Everything below is for the popup, not for scripts inside web pages.

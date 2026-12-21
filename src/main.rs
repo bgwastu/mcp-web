@@ -106,18 +106,13 @@ impl App {
                 json!({"via": "parallel"}),
             )
         } else {
-            // Case and spacing do not change what Google answers.
-            let key = query
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
+            // Preserve literal text and operators such as uppercase OR.
             let age = days.map(|d| d.to_string()).unwrap_or_default();
             let google = self
                 .results
                 .get_or_load(
-                    "answer",
-                    &[&key, &age],
+                    "answer-v2",
+                    &[query, &age],
                     SEARCH_TTL,
                     self.nodes.search(query, days),
                 )
@@ -321,7 +316,10 @@ impl Mcp {
             let read = if on_reddit {
                 beating(&context, read).await
             } else {
-                Some(read.await)
+                tokio::select! {
+                    result = read => Some(result),
+                    () = context.ct.cancelled() => None,
+                }
             };
             match read {
                 Some(Ok(read)) => read,
@@ -703,6 +701,31 @@ mod tests {
     async fn done(app: App, name: &str) {
         app.db.close().await;
         std::fs::remove_dir_all(dir(name)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_answers_preserve_operators_spacing_and_age() {
+        let app = app("literal", "", "").await;
+        let query = r#"a OR "two  words""#;
+        let _: Answer = app
+            .results
+            .get_or_load("answer-v2", &[query, "2"], SEARCH_TTL, async {
+                Ok(Answer {
+                    text: "cached".into(),
+                    node: "browser".into(),
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(app.search(query, false, Some(2)).await.unwrap().0, "cached");
+        for (other, days) in [
+            (r#"a or "two  words""#, 2),
+            (r#"a OR "two words""#, 2),
+            (query, 3),
+        ] {
+            assert!(app.search(other, false, Some(days)).await.is_err());
+        }
+        done(app, "literal").await;
     }
 
     #[tokio::test]

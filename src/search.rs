@@ -715,6 +715,16 @@ impl Nodes {
         if job.live {
             return self.finish_live(job, markdown, error, quota);
         }
+        if !job.google {
+            if let Some(error) = error {
+                bail!(
+                    "extension error: {}",
+                    error.chars().take(100).collect::<String>()
+                );
+            }
+            ensure!(!markdown.trim().is_empty(), "empty answer");
+            return Ok((markdown, citations));
+        }
         if let Some(error) = error {
             let mut state = self.state();
             let now = Instant::now();
@@ -1234,7 +1244,7 @@ pub async fn parallel(
             Ask::Results => format!("Parallel returned HTTP {status}"),
         }
     );
-    parallel_answer(&response.json().await?)
+    parallel_answer(&crate::reader::json_body(response).await?)
 }
 
 #[cfg(test)]
@@ -1393,7 +1403,7 @@ mod tests {
         let mut laptop = join(&nodes, "laptop");
         nodes.state().resting.insert(
             "laptop".to_owned(),
-            (Instant::now() + CAPTCHA_REST, "CAPTCHA".to_owned()),
+            (Instant::now() + CAPTCHA_REST, CAPTCHA_REASON.to_owned()),
         );
         let (thread, ()) = tokio::join!(nodes.reddit("abc", None), async {
             let message = command(&mut laptop).await;
@@ -1403,6 +1413,7 @@ mod tests {
             nodes.deliver("laptop", result(id, "# Title", None));
         });
         assert_eq!(thread.unwrap(), "# Title");
+        assert_eq!(nodes.status("laptop")["reason"], CAPTCHA_REASON);
     }
 
     fn thread_command() -> Value {

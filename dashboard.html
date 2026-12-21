@@ -519,6 +519,7 @@
     $("online-count").textContent = online.length + " online";
     $("routing").textContent = ready
       ? "Google AI Mode is available." + (data.parallel_configured ? " Parallel is on standby." : " No fallback configured.")
+      : online.length ? "All browsers are resting. Searches can wait up to four minutes."
       : data.parallel_configured ? "Parallel is handling searches while no browser is available." : "Search unavailable. Connect a browser or configure Parallel.";
     $("empty").hidden = data.nodes.length > 0;
     const existing = new Map([...$("nodes").children].map(el => [el.dataset.id, el]));

@@ -5,7 +5,7 @@
   if (window.top === window) return;
   if (location.ancestorOrigins?.[0] !== `chrome-extension://${chrome.runtime.id}`) return;
 
-  const key = new URLSearchParams(location.hash.slice(1)).get("_oq");
+  const key = new URLSearchParams(location.hash.slice(1)).get("_oq") || /^mcp-(\d+)$/.exec(window.name)?.[1];
   const send = (result) => chrome.runtime.sendMessage({ type: "ANSWER", key, ...result });
 
   // Google sends suspected bots to /sorry/. The page is passed on so the person can solve it.

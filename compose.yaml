@@ -2,6 +2,8 @@ services:
   mcp-web:
     image: ghcr.io/bgwastu/mcp-web:latest
     pull_policy: always
+    ports:
+      - "127.0.0.1:3000:3000"
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |

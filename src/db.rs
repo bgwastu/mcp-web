@@ -21,6 +21,7 @@ pub async fn open(dir: &Path) -> Result<SqlitePool> {
     sqlx::raw_sql("CREATE TABLE IF NOT EXISTS request_history(id INTEGER PRIMARY KEY AUTOINCREMENT,time INTEGER NOT NULL,tool TEXT NOT NULL,ms INTEGER NOT NULL,failed INTEGER NOT NULL,parameters TEXT NOT NULL,response TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS request_history_time ON request_history(time);
     CREATE TABLE IF NOT EXISTS result_cache(key TEXT PRIMARY KEY,value TEXT NOT NULL,expires INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS result_cache_expires ON result_cache(expires);
     CREATE TABLE IF NOT EXISTS removed_nodes(id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,name TEXT NOT NULL,version TEXT NOT NULL,seen INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS search_counts(day TEXT NOT NULL,source TEXT NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(day,source));").execute(&db).await?;
@@ -136,7 +137,7 @@ pub async fn usage(db: &SqlitePool, all_time: bool) -> Result<Value> {
     };
     let mut searches = json!({"google":0,"parallel":0});
     for row in sqlx::query(
-        "SELECT source,sum(count) AS count FROM search_counts WHERE day>=? GROUP BY source",
+        "SELECT source,sum(count) AS count FROM search_counts WHERE day>=? AND source IN ('google','parallel') GROUP BY source",
     )
     .bind(since)
     .fetch_all(db)

@@ -203,7 +203,7 @@ pub async fn json_body(r: Response) -> Result<Value> {
 impl Reader {
     pub fn new() -> Result<Self> {
         let http = Client::builder()
-            .user_agent("mcp-web/4.0")
+            .user_agent(concat!("mcp-web/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(18))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -564,11 +564,23 @@ async fn document(ext: &'static str, body: Vec<u8>) -> Result<String> {
     }
     Ok(text)
 }
+// A timed-out blocking parser keeps its permit until it actually stops.
+static PARSERS: Semaphore = Semaphore::const_new(4);
+
+async fn parser_slot() -> Result<tokio::sync::SemaphorePermit<'static>> {
+    tokio::time::timeout(Duration::from_secs(4), PARSERS.acquire())
+        .await
+        .map_err(|_| Unreadable("Document readers are busy. Retry shortly.".into()))?
+        .map_err(Into::into)
+}
+
 async fn convert(ext: &'static str, body: Vec<u8>) -> Result<String> {
+    let permit = parser_slot().await?;
     // A hostile file can stall the parser, which cannot be stopped, so only the wait is bounded.
     let converted = tokio::time::timeout(
         Duration::from_secs(25),
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let options = anytomd::ConversionOptions {
                 max_input_bytes: FILE_LIMIT,
                 max_uncompressed_zip_bytes: 100_000_000,
@@ -589,10 +601,14 @@ async fn convert(ext: &'static str, body: Vec<u8>) -> Result<String> {
 }
 /// The browser would show its PDF viewer instead of the document, so PDFs are read as text here.
 async fn pdf_text(body: Vec<u8>) -> Result<String> {
+    let permit = parser_slot().await?;
     // A hostile file can stall the parser, which cannot be stopped, so only the wait is bounded.
     let parsed = tokio::time::timeout(
         Duration::from_secs(25),
-        tokio::task::spawn_blocking(move || pdf_extract::extract_text_from_mem(&body)),
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            pdf_extract::extract_text_from_mem(&body)
+        }),
     )
     .await
     .map_err(|_| Unreadable("This PDF took too long to read".into()))?

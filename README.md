@@ -14,7 +14,7 @@ A small Rust MCP server for web search and reading public pages. Search is answe
 - `fetch` takes a public URL and returns Markdown for web pages and supported documents (PDF, DOCX, XLSX, XLS, PPTX and IPYNB). Links in a page come out as absolute URLs, and an RSS, Atom or JSON feed comes out as one dated, linked line per entry with the start of its text.
   - `max_chars` and `offset` read a long page in parts. Asked for neither, `fetch` returns the whole page: how much of it to keep is for the client to decide. A part that is not the end says where to go on.
 
-Google answers are cached for six hours and pages for 30 minutes, in SQLite, so they survive restarts. Parallel results and failures are not cached.
+SQLite keeps Google answers for six hours, Reddit pages for ten minutes and other pages for 30 minutes across restarts. Search cache entries distinguish case, internal whitespace and the age limit. Parallel results and failures are not cached.
 
 ## Browsers
 
@@ -41,7 +41,7 @@ The extension connects out to the server over a WebSocket, so the browser needs 
 
 Reddit lets a session read 100 threads in 10 minutes and says how many are left with each answer. The server keeps 5 for the person, and when a browser is out of them it says when to retry instead of asking. Lists are loaded the way the page loads more posts, which has a larger limit. Reddit search is not read: `search` with `site:reddit.com` finds threads. Reddit's policy does not allow collecting its data without approval, and an account used this way can be limited, so sign the browser profile in to an account you can afford that for.
 
-Without such a browser, or when Reddit turns it away, a thread comes from the [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive, whole thread at once. The archive runs days behind and keeps a post's first score until it catches up, so scores are shown only for posts over five days old. A thread it does not have yet is loaded by a connected browser in a hidden frame, without your Reddit cookies, which returns the comments the page shows, often fewer than the whole thread. A thread that none of these read is last asked of Google AI Mode through a connected browser, and the answer says so: it reads Google's own copy of the page, with the comments word for word but no scores, and the copy can be hours old. A thread under about an hour old often has no copy yet, and lists are not asked of it, because it gave stale rankings for them. Such a fetch can take as long as a search. A subreddit's newest posts also come from the archive then. Pages are kept for 10 minutes.
+Without such a browser, or when Reddit turns it away, a thread comes from the [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive, whole thread at once. The archive runs days behind and keeps a post's first score until it catches up, so scores are shown only for posts over five days old. A thread it does not have yet is loaded by a connected browser in a hidden frame, without your Reddit cookies, which returns the comments the page shows, often fewer than the whole thread. A thread that none of these read is last asked of Google AI Mode through a connected browser, and the answer says so: it reads Google's own copy of the page, with the comments word for word but no scores, and the copy can be hours old. A thread under about an hour old often has no copy yet, and lists are not asked of it, because it gave stale rankings for them. These reads have a 7½-minute deadline. Allow at least eight minutes in the client for Reddit threads. A subreddit's newest posts also come from the archive then. Pages are kept for 10 minutes.
 
 ### Install or update manually
 
@@ -57,7 +57,7 @@ To update, replace the contents of the same folder with the new release, then cl
 
 1. Get a [Parallel API key](https://platform.parallel.ai).
 2. Set `PARALLEL_API_KEY` and a long random `MCP_AUTH_TOKEN` in `.env`. Set `GITHUB_TOKEN` too if you read GitHub often: without it the API's shared limit blocks `fetch` from busy addresses.
-3. Run `docker compose pull && docker compose up -d --no-build`, then point your reverse proxy to port 3000 and set `MCP_ALLOWED_HOSTS` to your host name. The proxy must pass WebSockets on `/ext`.
+3. Run `docker compose pull && docker compose up -d --no-build`, then point a reverse proxy on the host to `127.0.0.1:3000` (or `mcp-web:3000` on the Compose network) and set `MCP_ALLOWED_HOSTS` to your host name. The proxy must pass WebSockets on `/ext`.
 
 `MCP_AUTH_TOKEN` is the only secret you handle: MCP clients send it to `/mcp` as a bearer token, you sign in to the dashboard at `/` with it, and connected browsers use it. Changing it disconnects them all until they are connected again.
 
