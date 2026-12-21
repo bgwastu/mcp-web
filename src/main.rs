@@ -55,6 +55,9 @@ const REDDIT_TTL: Duration = Duration::from_secs(10 * 60);
 const FETCH_DEADLINE: Duration = Duration::from_secs(55);
 // Reading stops a little earlier so its own error is reported instead of the generic timeout.
 const FETCH_WORK: Duration = Duration::from_secs(52);
+// A Reddit thread no browser could read is last asked of Google AI Mode, which takes as long as
+// a search, after the ways before it have taken their turns.
+const REDDIT_DEADLINE: Duration = Duration::from_secs(search::LONGEST.as_secs() + 2 * 60);
 // Leaves a browser enough of the minute to read a Reddit thread instead.
 const ARCHIVE_WAIT: Duration = Duration::from_secs(26);
 // A search waits for Google AI Mode for minutes, and may then fall back to Parallel.
@@ -144,20 +147,31 @@ impl App {
     }
 
     /// A Reddit page is read by a browser signed in to Reddit when one can. Otherwise, or when
-    /// Reddit turns it away, a thread comes from the archive and then from a hidden frame, and
-    /// a subreddit's newest posts from the archive. If nothing works, Reddit's reason is told.
+    /// Reddit turns it away, a thread comes from the archive, then from a hidden frame, and last
+    /// from Google AI Mode's reading of its own copy. A subreddit's newest posts come from the
+    /// archive. If nothing works, Reddit's reason is told.
     async fn read_page(&self, url: Url, deadline: Instant) -> Result<String> {
-        let refused = match Live::from_url(&url) {
-            Some(live) => match self.read_live(&live).await {
+        let live = Live::from_url(&url);
+        let refused = match &live {
+            Some(live) => match self.read_live(live).await {
                 Ok(page) => return Ok(page),
                 Err(why) => why.downcast::<Refused>().ok(),
             },
             None => None,
         };
-        settle(self.read_elsewhere(url, deadline).await, refused)
+        let read = self.read_elsewhere(url.clone(), deadline).await;
+        let read = match (read, &live) {
+            (Err(failure), Some(Live::Thread { post, .. })) => {
+                let google = self.read_google(&url, post).await;
+                last_resort(failure, google)
+            }
+            (read, _) => read,
+        };
+        settle(read, refused)
     }
 
-    /// A Reddit thread the archive cannot give in time is read in a browser.
+    /// A Reddit thread the archive cannot give in time is read in a browser. A failure is
+    /// handed on as it came, for what is left to try.
     async fn read_elsewhere(&self, url: Url, deadline: Instant) -> Result<String> {
         let Some((post, reply)) = sources::reddit_post(&url) else {
             return self.reader.read(url, deadline).await;
@@ -171,12 +185,34 @@ impl App {
         };
         match self.nodes.reddit(&post, reply.as_deref()).await {
             Ok(page) => Ok(page),
-            Err(browser) => match failure.downcast_ref::<sources::Partial>() {
-                // The post alone is better than nothing.
-                Some(sources::Partial(text)) => Ok(text.clone()),
-                None => Err(anyhow!("{failure}. In a browser: {browser:#}")),
-            },
+            Err(_) if failure.is::<sources::Partial>() => Err(failure),
+            Err(browser) => Err(anyhow!("{failure}. In a browser: {browser:#}")),
         }
+    }
+
+    /// What Google AI Mode makes of a thread from its own copy of the page: `None` when no
+    /// browser is connected to ask it with.
+    async fn read_google(&self, url: &Url, post: &str) -> Option<Result<String>> {
+        if !self.nodes.online() {
+            return None;
+        }
+        let question = reddit::thread_question(url, post);
+        Some(match self.nodes.ask(&question).await {
+            Ok(answer) => reddit::from_google(&answer),
+            Err(why) => Err(why),
+        })
+    }
+}
+
+/// What a thread comes to when the archive and the browsers failed: what Google AI Mode made of
+/// it, else the post alone if the archive had that, else the failures, Google's among them.
+fn last_resort(failure: anyhow::Error, google: Option<Result<String>>) -> Result<String> {
+    match (google, failure.downcast_ref::<sources::Partial>()) {
+        (Some(Ok(page)), _) => Ok(page),
+        // The post alone is better than nothing.
+        (_, Some(sources::Partial(text))) => Ok(text.clone()),
+        (Some(Err(google)), None) => Err(anyhow!("{failure}. Google AI Mode: {google:#}")),
+        (None, None) => Err(failure),
     }
 }
 
@@ -249,33 +285,54 @@ impl Mcp {
         description = "Read a public URL as Markdown, including Reddit threads with comments, PDFs and Office files. Cannot log in, so do not use it for pages that need authentication.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
-    async fn fetch(&self, Parameters(args): Parameters<Fetch>) -> CallToolResult {
+    async fn fetch(
+        &self,
+        Parameters(args): Parameters<Fetch>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         let start = Instant::now();
         let response = async {
             ensure!(args.url.len() <= 8192, "URL is too long");
             let url = Reader::url(args.url.trim())?;
             let url = reader::source_url(url.as_str())?;
-            let ttl = if reddit::on_reddit(&url) {
-                REDDIT_TTL
+            let on_reddit = reddit::on_reddit(&url);
+            let (ttl, deadline) = if on_reddit {
+                (REDDIT_TTL, REDDIT_DEADLINE)
             } else {
-                PAGE_TTL
+                (PAGE_TTL, FETCH_DEADLINE)
             };
-            let page: String = self
-                .0
-                .results
-                .get_or_load(
-                    "page",
-                    &[url.as_str()],
-                    ttl,
-                    self.0.read_page(url.clone(), start + FETCH_WORK),
-                )
-                .await?;
-            let page = reader::window(&page, args.offset.unwrap_or(0), args.max_chars)?;
-            Ok(CallToolResult::success(vec![ContentBlock::text(page)]))
+            let read = async {
+                let page: String = self
+                    .0
+                    .results
+                    .get_or_load(
+                        "page",
+                        &[url.as_str()],
+                        ttl,
+                        self.0.read_page(url.clone(), start + FETCH_WORK),
+                    )
+                    .await?;
+                let page = reader::window(&page, args.offset.unwrap_or(0), args.max_chars)?;
+                Ok(CallToolResult::success(vec![ContentBlock::text(page)]))
+            };
+            let read = tokio::time::timeout(deadline, read);
+            // A Reddit thread may end up with Google AI Mode, which takes as long as a search:
+            // the client is told now and then that the read is still going.
+            let read = if on_reddit {
+                beating(&context, read).await
+            } else {
+                Some(read.await)
+            };
+            match read {
+                Some(Ok(read)) => read,
+                Some(Err(_)) => Err(anyhow!(
+                    "Fetch took longer than {} seconds. Retry shortly.",
+                    deadline.as_secs()
+                )),
+                None => Err(anyhow!("Fetch was cancelled")),
+            }
         };
-        let response = tokio::time::timeout(FETCH_DEADLINE, response)
-            .await
-            .unwrap_or_else(|_| Err(anyhow!("Fetch took longer than 55 seconds. Retry shortly.")));
+        let response = response.await;
         self.finish("fetch", json!(args), start, response).await
     }
     async fn finish(
@@ -331,7 +388,7 @@ async fn still_going(context: &RequestContext<RoleServer>, count: f64) {
             context.peer.notify_progress(progress).await
         }
         None => {
-            let log = LoggingMessageNotificationParam::new(LoggingLevel::Debug, json!("searching"));
+            let log = LoggingMessageNotificationParam::new(LoggingLevel::Debug, json!("working"));
             context.peer.notify_logging_message(log).await
         }
     };
@@ -607,6 +664,39 @@ mod tests {
         assert_eq!(
             settle(archive(), None).unwrap_err().to_string(),
             "Reddit archive: no answer"
+        );
+    }
+
+    #[test]
+    fn google_is_the_last_thing_a_thread_is_asked() {
+        let failure =
+            || anyhow!("The Reddit archive has no such thread. In a browser: it timed out");
+        let page = || {
+            Some(Ok(
+                "Reddit could not be read, so this is Google AI Mode's reading.".into(),
+            ))
+        };
+        let no_copy = || Some(Err(anyhow!("Google AI Mode has no copy of this thread")));
+        assert_eq!(
+            last_resort(failure(), page()).unwrap(),
+            "Reddit could not be read, so this is Google AI Mode's reading."
+        );
+        assert_eq!(
+            last_resort(failure(), no_copy()).unwrap_err().to_string(),
+            "The Reddit archive has no such thread. In a browser: it timed out. Google AI Mode: Google AI Mode has no copy of this thread"
+        );
+        // With no browser to ask, the failures are all there is to say, once.
+        assert_eq!(
+            last_resort(failure(), None).unwrap_err().to_string(),
+            "The Reddit archive has no such thread. In a browser: it timed out"
+        );
+        // The post alone, from the archive, is kept for when Google has nothing better.
+        let post = || anyhow::Error::from(sources::Partial("# Title".into()));
+        assert_eq!(last_resort(post(), None).unwrap(), "# Title");
+        assert_eq!(last_resort(post(), no_copy()).unwrap(), "# Title");
+        assert_eq!(
+            last_resort(post(), page()).unwrap(),
+            "Reddit could not be read, so this is Google AI Mode's reading."
         );
     }
 

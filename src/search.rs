@@ -611,6 +611,18 @@ impl Nodes {
         }
     }
 
+    /// Whether any browser is connected.
+    pub fn online(&self) -> bool {
+        !self.state().online.is_empty()
+    }
+
+    /// Google AI Mode's answer to a question as it is written: no words added, no sources.
+    pub async fn ask(&self, question: &str) -> Result<String> {
+        let command = json!({"type": "search", "query": question});
+        let (_, markdown, _) = self.run(command, &GOOGLE).await?;
+        Ok(without_page_chrome(&markdown, &[]))
+    }
+
     /// Ask nodes until one returns text, with its name and the links it cited. A search
     /// that nothing can take yet waits for a node to free up or a rest to end, as long as
     /// that comes before its deadline; waiting longer would only delay the fallback.
@@ -1324,6 +1336,29 @@ mod tests {
         // The answer and its sources, and nothing about where it came from.
         assert_eq!(answer.text, "Hello\n\n[1] https://example.com/a");
         assert_eq!(answer.node, "laptop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_is_asked_as_it_is_written() {
+        let nodes = Nodes::default();
+        assert!(!nodes.online());
+        let error = nodes.ask("Open this thread").await.unwrap_err();
+        assert_eq!(error.to_string(), "no browser is connected");
+
+        let mut laptop = join(&nodes, "laptop");
+        assert!(nodes.online());
+        let (text, sent) = tokio::join!(
+            nodes.ask("Open this thread"),
+            answer(&nodes, "laptop", &mut laptop, |job| result(
+                job,
+                "Title: A [](https://example.com/a)",
+                None
+            ))
+        );
+        // Google gets no words of ours, and what comes back has no list of sources.
+        assert_eq!(sent["type"], "search");
+        assert_eq!(sent["query"], "Open this thread");
+        assert_eq!(text.unwrap(), "Title: A");
     }
 
     #[tokio::test(start_paused = true)]

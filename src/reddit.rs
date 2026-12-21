@@ -223,6 +223,42 @@ impl fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+const FROM_GOOGLE: &str = "Reddit could not be read, so this is Google AI Mode's reading of Google's copy of the thread, which may be hours old.";
+
+/// What Google AI Mode is asked to read a thread it has a copy of. Asked to research the
+/// thread, as `search` does, it wrote a fact-check of the thread's subject. Asked this way it
+/// gave 27 of the 28 comments of one thread word for word, with "not shown" for every score, and for a
+/// thread it has no copy of, a bare NOT FOUND (a thread 9 minutes old, and one that never was).
+/// It had no copy of a link to one comment in a thread it had, so the thread is asked for.
+pub fn thread_question(url: &Url, post: &str) -> String {
+    let segments: Vec<_> = url
+        .path_segments()
+        .map(|s| s.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let path = match segments.iter().position(|s| *s == "comments") {
+        // Through the title in the address, without a comment's id after it.
+        Some(at) if url.host_str() != Some("redd.it") => {
+            segments[..(at + 3).min(segments.len())].join("/")
+        }
+        _ => format!("comments/{post}"),
+    };
+    format!(
+        "Open this Reddit thread and read it: https://www.reddit.com/{path}/\nReport only what the page shows. Give the title, subreddit, author, how long ago it was posted, the link it points to, the post text, the score and the number of comments. Then every comment you can see, in the order the page lists them, each with its author, its score and its exact words. Write \"not shown\" for anything you cannot see. Do not guess, do not add facts from other pages, do not fact-check. If you cannot open the thread, answer only: NOT FOUND. No filler, no follow-up questions."
+    )
+}
+
+/// What Google AI Mode wrote about a thread, said to be what it is, or an error if it had no
+/// copy of the thread.
+pub fn from_google(answer: &str) -> Result<String> {
+    let text = answer.trim();
+    let start = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    ensure!(
+        !text.is_empty() && !start.to_ascii_lowercase().starts_with("not found"),
+        "Google AI Mode has no copy of this thread"
+    );
+    Ok(format!("{FROM_GOOGLE}\n\n{text}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,5 +478,79 @@ mod tests {
             Refused::parse("reddit_quota:soon"),
             Refused::Failed("reddit_quota:soon".into())
         );
+    }
+
+    fn asked(url: &str, post: &str) -> String {
+        thread_question(&Url::parse(url).unwrap(), post)
+    }
+
+    #[test]
+    fn google_is_asked_for_the_page_and_nothing_else() {
+        let question = asked(
+            "https://old.reddit.com/r/rust/comments/abc123/title/?utm_source=share#top",
+            "abc123",
+        );
+        // The address is the thread's, on the site Google has a copy of, without what follows.
+        assert!(
+            question.starts_with(
+                "Open this Reddit thread and read it: https://www.reddit.com/r/rust/comments/abc123/title/\n"
+            ),
+            "{question}"
+        );
+        for needed in [
+            "\"not shown\"",
+            "NOT FOUND",
+            "do not fact-check",
+            "its exact words",
+        ] {
+            assert!(question.contains(needed), "{needed}");
+        }
+        assert!(!question.contains("Research"));
+        // A link to one comment is asked for as the thread it is in, a short link in full.
+        assert_eq!(
+            asked(
+                "https://www.reddit.com/r/rust/comments/abc123/title/def456/?context=3",
+                "abc123"
+            ),
+            question
+        );
+        let bare = asked("https://www.reddit.com/r/rust/comments/abc123/", "abc123");
+        assert!(bare.contains("read it: https://www.reddit.com/r/rust/comments/abc123/\n"));
+        for short in [
+            "https://redd.it/abc123",
+            "https://www.reddit.com/gallery/abc123",
+        ] {
+            assert!(
+                asked(short, "abc123")
+                    .contains("read it: https://www.reddit.com/comments/abc123/\n"),
+                "{short}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_google_wrote_is_said_to_be_that() {
+        let page = from_google("Title: Why Rust\nScore: 12\nComments: 3\n").unwrap();
+        assert_eq!(
+            page,
+            format!("{FROM_GOOGLE}\n\nTitle: Why Rust\nScore: 12\nComments: 3")
+        );
+        assert!(page.starts_with("Reddit could not be read"));
+        // No copy, however it is written.
+        for none in [
+            "NOT FOUND",
+            "**NOT FOUND**",
+            "Not found.",
+            "\n  not found — blocked",
+            "",
+        ] {
+            assert_eq!(
+                from_google(none).unwrap_err().to_string(),
+                "Google AI Mode has no copy of this thread",
+                "{none:?}"
+            );
+        }
+        // A thread that merely says it in a title is a thread.
+        assert!(from_google("Title: Not found\nScore: 1").is_ok());
     }
 }
