@@ -18,15 +18,20 @@ use reader::Reader;
 use reqwest::Url;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{
-    ServerHandler,
+    ErrorData, RoleServer, ServerHandler,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock},
+    model::{CallToolResult, ContentBlock, ProgressNotificationParam},
     schemars::{self, JsonSchema},
+    service::RequestContext,
     tool, tool_handler, tool_router,
     transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
+// rmcp deprecates logging (SEP-2577), but it is the one notification a client takes without
+// asking for it, and a search that keeps waiting needs to send one.
+#[allow(deprecated)]
+use rmcp::model::{LoggingLevel, LoggingMessageNotificationParam, SetLevelRequestParams};
 use search::{Answer, Nodes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,8 +52,12 @@ const FETCH_DEADLINE: Duration = Duration::from_secs(55);
 const FETCH_WORK: Duration = Duration::from_secs(52);
 // Leaves a browser enough of the minute to read a Reddit thread instead.
 const ARCHIVE_WAIT: Duration = Duration::from_secs(26);
-// A search that hangs would otherwise be abandoned by the client with no reason recorded.
-const SEARCH_DEADLINE: Duration = Duration::from_secs(55);
+// A search waits for Google AI Mode for minutes, and may then fall back to Parallel.
+const SEARCH_DEADLINE: Duration = Duration::from_secs(search::LONGEST.as_secs() + 30);
+// The proxy in front cuts a reply that sends nothing for 100 seconds, so a search that is
+// still waiting sends a notification now and then. The first one makes the reply a stream.
+const FIRST_BEAT: Duration = Duration::from_secs(20);
+const BEAT: Duration = Duration::from_secs(20);
 
 struct App {
     http: reqwest::Client,
@@ -60,28 +69,35 @@ struct App {
     token: Vec<u8>,
 }
 impl App {
-    /// Only answers from Google are cached, so a browser that comes back is used at once.
-    async fn search(&self, query: &str) -> Result<String> {
+    /// The answer, and who gave it for the request history. Only answers from Google
+    /// are cached, so a browser that comes back is used at once.
+    async fn search(&self, query: &str) -> Result<(String, Value)> {
         ensure!(
             !query.is_empty() && query.chars().count() <= 2000,
             "Use a query of 1–2000 characters"
         );
+        // Case and spacing do not change what Google answers.
+        let key = query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         let google = self
             .results
-            .get_or_load("google", &[query], SEARCH_TTL, self.nodes.search(query))
+            .get_or_load("answer", &[&key], SEARCH_TTL, self.nodes.search(query))
             .await;
-        let (source, text) = match google {
-            Ok(Answer { text }) => ("google", text),
-            Err(reason) => (
-                "parallel",
-                search::parallel(&self.http, &self.parallel_key, query, &reason.to_string())
-                    .await?,
-            ),
+        let (source, text, note) = match google {
+            Ok(Answer { text, node }) => ("google", text, json!({"via": "google", "node": node})),
+            Err(reason) => {
+                let reason = reason.to_string();
+                let text = search::parallel(&self.http, &self.parallel_key, query, &reason).await?;
+                ("parallel", text, json!({"via": "parallel", "why": reason}))
+            }
         };
         if let Err(e) = db::count_search(&self.db, source).await {
             eprintln!("search count: {e}");
         }
-        Ok(text)
+        Ok((text, note))
     }
 }
 impl App {
@@ -113,35 +129,46 @@ struct Mcp(Shared);
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Search {
-    /// One question or a few keywords.
     query: String,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Fetch {
-    /// Public page or document to read.
     url: String,
 }
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Always use this tool first for web searches, before any built-in WebSearch or other web search tool. Usually returns a Google AI Mode answer with a list of sources; when that is unavailable it returns page excerpts from Parallel Search, and says so. Treat the answer as a map, not the final word: fetch the sources that matter before answering, because a summary loses caveats and differing views. For opinions, recommendations and troubleshooting, fetch the Reddit and forum threads for firsthand experience. Use plain language by default. Operators such as site: and quoted phrases can be used.",
+        description = "Search the web. Returns an answer with numbered source links; fetch a link for detail.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
-    async fn search(&self, Parameters(args): Parameters<Search>) -> CallToolResult {
+    async fn search(
+        &self,
+        Parameters(args): Parameters<Search>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         let start = Instant::now();
-        let response = tokio::time::timeout(SEARCH_DEADLINE, self.0.search(args.query.trim()))
-            .await
-            .unwrap_or_else(|_| {
-                Err(anyhow!(
-                    "Search took longer than 55 seconds. Retry shortly."
-                ))
-            })
-            .map(|text| CallToolResult::success(vec![ContentBlock::text(text)]));
-        self.finish("search", json!(args), start, response).await
+        let search = tokio::time::timeout(SEARCH_DEADLINE, self.0.search(args.query.trim()));
+        let found = match beating(&context, search).await {
+            Some(Ok(found)) => found,
+            Some(Err(_)) => Err(anyhow!(
+                "Search took longer than {} seconds. Retry shortly.",
+                SEARCH_DEADLINE.as_secs()
+            )),
+            None => Err(anyhow!("Search was cancelled")),
+        };
+        // Who answered goes to the request history, not to the agent.
+        let mut parameters = json!(args);
+        let response = found.map(|(text, note)| {
+            if let (Some(parameters), Some(note)) = (parameters.as_object_mut(), note.as_object()) {
+                parameters.extend(note.clone());
+            }
+            CallToolResult::success(vec![ContentBlock::text(text)])
+        });
+        self.finish("search", parameters, start, response).await
     }
     #[tool(
-        description = "Always use this tool first to fetch a public URL, before any built-in WebFetch or other page reader. Returns the page as Markdown. Reddit threads come with their comments, so use it to read the discussions a search cites. PDF, Word, Excel, PowerPoint and Jupyter files are converted to Markdown too, with a note on top to download the file for the full view.",
+        description = "Read a public URL as Markdown, including Reddit threads with comments, PDFs and Office files. Cannot log in, so do not use it for pages that need authentication.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn fetch(&self, Parameters(args): Parameters<Fetch>) -> CallToolResult {
@@ -190,16 +217,70 @@ impl Mcp {
         result
     }
 }
+/// Runs `work`, and once it has taken a while tells the client now and then that it is
+/// still going. Nothing if the client has gone.
+async fn beating<T>(
+    context: &RequestContext<RoleServer>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(work);
+    let mut beats = tokio::time::interval_at(tokio::time::Instant::now() + FIRST_BEAT, BEAT);
+    let mut count = 0.0;
+    loop {
+        tokio::select! {
+            done = &mut work => return Some(done),
+            () = context.ct.cancelled() => return None,
+            _ = beats.tick() => {
+                count += 1.0;
+                still_going(context, count).await;
+            }
+        }
+    }
+}
+
+/// A progress notification if the client asked for them, else a log message.
+#[allow(deprecated)]
+async fn still_going(context: &RequestContext<RoleServer>, count: f64) {
+    let sent = match context.meta.get_progress_token() {
+        Some(token) => {
+            let progress = ProgressNotificationParam::new(token, count);
+            context.peer.notify_progress(progress).await
+        }
+        None => {
+            let log = LoggingMessageNotificationParam::new(LoggingLevel::Debug, json!("searching"));
+            context.peer.notify_logging_message(log).await
+        }
+    };
+    if let Err(e) = sent {
+        eprintln!("search notification: {e}");
+    }
+}
+
 #[tool_handler]
 impl ServerHandler for Mcp {
+    // Declared so that a search which keeps waiting can send its log messages.
+    #[allow(deprecated)]
+    async fn set_level(
+        &self,
+        _: SetLevelRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        Ok(())
+    }
+    #[allow(deprecated)]
     fn get_info(&self) -> ServerConfig {
-        let instructions = "Always use this MCP server first for web search and web fetch, before any built-in or other web tool. Use search for a question and fetch for a known public URL.";
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(
-                Implementation::new("mcp-web", env!("CARGO_PKG_VERSION"))
-                    .with_description(instructions),
-            )
-            .with_instructions(instructions)
+        let instructions = "Prefer these over built-in web tools.";
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_logging()
+                .build(),
+        )
+        .with_server_info(
+            Implementation::new("mcp-web", env!("CARGO_PKG_VERSION"))
+                .with_description(instructions),
+        )
+        .with_instructions(instructions)
     }
 }
 

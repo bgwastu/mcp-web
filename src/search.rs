@@ -1,7 +1,8 @@
 //! Web search. The browser extension on a connected machine (a "node") answers from
-//! Google AI Mode; Parallel Search answers when no node can.
+//! Google AI Mode, and a search waits for a node that is busy or resting before it gives
+//! up on it. Parallel Search answers only when no node can in time.
 
-use crate::db;
+use crate::{db, reader::without_anchors};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use serde::{Deserialize, Serialize};
@@ -9,29 +10,49 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use std::{
     collections::HashMap,
+    fmt,
     sync::{Mutex, MutexGuard},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    sync::mpsc,
+    sync::{Notify, mpsc},
     time::{Instant, timeout, timeout_at},
 };
 use url::Url;
 
-/// Appended to every Google query, to keep disagreements in the answer and the
-/// closing offers out. Keep it short: a long instruction is searched for instead
-/// of followed.
-const ANSWER_STYLE: &str = " (Keep the nuances and disagreements, citing forum discussions. Do not ask questions or offer further help.)";
-/// Ends every answer, so the agent reads the pages rather than stopping here.
-const READ_SOURCES: &str = "Next: a search answer can lose caveats and disagreements. Before relying on it, use fetch on the sources that matter. For opinions and firsthand experience, read the Reddit and forum threads; fetch returns Reddit threads with their comments.";
+/// Added to every question for Google, as words, which Google follows like any others. In
+/// AI Mode "Be brief" gave a 1,500-character answer on one question and only a list of web
+/// links on another; this gave 3,200 to 6,000 characters from 6 to 18 links on four, with
+/// the wrong assumptions in the question corrected and the disagreements listed.
+const ANSWER_STYLE: &str = " (Research thoroughly: use many independent sources, primary documentation and firsthand reports. Be objective and critical, not agreeable: correct wrong assumptions, flag promotional bias, show where sources disagree, and say how sure you are. No filler, no follow-up questions.)";
 // A sleeping laptop keeps its socket open for a while, so a node must say it took the job.
 const ACK: Duration = Duration::from_secs(3);
-const ATTEMPT: Duration = Duration::from_secs(20);
-// All nodes together. What is left of the client's minute is for the fallback.
+/// One question to Google. The extension gives up a little sooner, to say why.
+const ATTEMPT_SECS: u64 = 90;
+const ATTEMPT: Duration = Duration::from_secs(ATTEMPT_SECS);
+/// How long a search waits for Google AI Mode before another search answers: for a browser
+/// that is busy, or resting after a CAPTCHA, or for the person to solve it.
+const PATIENCE_SECS: u64 = 4 * 60;
+/// The most a search can take in the browsers: the wait, then one last question.
+pub const LONGEST: Duration = Duration::from_secs(PATIENCE_SECS + ATTEMPT_SECS);
+// A Reddit thread is not worth minutes: a fetch is waiting for it.
 const NODES: Duration = Duration::from_secs(25);
+/// Google gets one question at a time from a browser, a few seconds apart, as from a
+/// person: bursts are what it takes for a robot.
+const GAP: Duration = Duration::from_secs(4);
+const GAP_SPREAD_MS: u64 = 4_000;
+/// How often one search asks Google before another search answers.
+const TRIES: u32 = 3;
+/// A browser that drops in the middle of a search usually reconnects within seconds.
+const RECONNECT: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(60);
-const CAPTCHA_REST: Duration = Duration::from_secs(30 * 60);
+/// A CAPTCHA rests the node this long, and each one in a row doubles the rest, up to
+/// half an hour. Plain questions get through again within minutes, so a fixed half
+/// hour kept most of them from Google for nothing.
+const CAPTCHA_REST: Duration = Duration::from_secs(60);
+const CAPTCHA_REST_MAX: Duration = Duration::from_secs(30 * 60);
+const CAPTCHA_REASON: &str = "Google asked for a CAPTCHA";
 const QUOTA_REST: Duration = Duration::from_secs(6 * 3600);
 
 const PARALLEL_URL: &str = "https://api.parallel.ai/v1/search";
@@ -39,6 +60,9 @@ const PARALLEL_URL: &str = "https://api.parallel.ai/v1/search";
 #[derive(Serialize, Deserialize)]
 pub struct Answer {
     pub text: String,
+    /// The browser that read Google, for the request history.
+    #[serde(default)]
+    pub node: String,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +78,8 @@ struct Hello {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum FromNode {
     Ping,
+    /// The person solved Google's CAPTCHA in that browser.
+    Solved,
     Ack {
         job: u64,
     },
@@ -76,11 +102,17 @@ enum Event {
     },
 }
 
+struct Running {
+    events: mpsc::UnboundedSender<Event>,
+    /// A question for Google, as opposed to a Reddit thread.
+    google: bool,
+}
+
 struct Node {
     name: String,
     connection: u64,
     outbox: mpsc::UnboundedSender<String>,
-    jobs: HashMap<u64, mpsc::UnboundedSender<Event>>,
+    jobs: HashMap<u64, Running>,
 }
 
 #[derive(Default)]
@@ -88,6 +120,10 @@ struct State {
     online: HashMap<String, Node>,
     // Kept apart from `online` so that reconnecting does not end a rest.
     resting: HashMap<String, (Instant, String)>,
+    // CAPTCHAs in a row since the node last answered; each doubles the next rest.
+    strikes: HashMap<String, u32>,
+    // When a node may be asked its next question for Google.
+    spaced: HashMap<String, Instant>,
     counter: u64,
 }
 
@@ -96,6 +132,8 @@ pub struct Nodes {
     state: Mutex<State>,
     // Serialize registration and removal across SQLite and the live socket map.
     registration: tokio::sync::Mutex<()>,
+    // Rung when a node frees up, joins, leaves or is let off a rest, for the searches waiting.
+    changed: Notify,
 }
 
 struct Job<'a> {
@@ -103,6 +141,7 @@ struct Job<'a> {
     node: String,
     name: String,
     id: u64,
+    google: bool,
     events: mpsc::UnboundedReceiver<Event>,
 }
 impl Drop for Job<'_> {
@@ -116,8 +155,67 @@ impl Drop for Job<'_> {
                 .outbox
                 .send(json!({"type":"cancel","job":self.id}).to_string());
         }
+        if self.google {
+            state
+                .spaced
+                .insert(self.node.clone(), Instant::now() + gap(self.id));
+        }
+        drop(state);
+        self.nodes.changed.notify_waiters();
     }
 }
+
+/// How long a node is left alone after a question for Google, a little different each time.
+fn gap(job: u64) -> Duration {
+    GAP + Duration::from_millis(job.wrapping_mul(2_654_435_761) % GAP_SPREAD_MS)
+}
+
+/// A node that never took the job, and is not asked again within the search.
+#[derive(Debug)]
+struct Silent;
+impl fmt::Display for Silent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("did not respond")
+    }
+}
+impl std::error::Error for Silent {}
+
+/// What a search can do with the nodes at this moment.
+enum Assigned<'a> {
+    Job(Job<'a>),
+    /// Every node it could use is resting, spaced apart or busy. `until` is when the first
+    /// rest or pause ends, and `open` says that a node busy with another search may free
+    /// up before then.
+    Wait {
+        until: Option<Instant>,
+        open: bool,
+        why: &'static str,
+    },
+    /// Every node it could use has failed it already.
+    NoNode,
+    /// No node is connected.
+    Offline,
+}
+
+/// How hard a search tries.
+struct Limits {
+    /// How long it waits for a node.
+    patience: Duration,
+    /// How many questions it asks in all.
+    tries: u32,
+    /// How many times one node may fail it before that node is left out.
+    per_node: u32,
+}
+const GOOGLE: Limits = Limits {
+    patience: Duration::from_secs(PATIENCE_SECS),
+    tries: TRIES,
+    per_node: TRIES,
+};
+const REDDIT: Limits = Limits {
+    patience: NODES,
+    tries: u32::MAX,
+    per_node: 1,
+};
 
 impl Nodes {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -215,6 +313,7 @@ impl Nodes {
         db::remove_node(db, id).await?;
         // Dropping the senders ends the socket loop and releases waiting searches.
         self.state().online.remove(id);
+        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -231,6 +330,8 @@ impl Nodes {
                 jobs: HashMap::new(),
             },
         );
+        drop(state);
+        self.changed.notify_waiters();
         connection
     }
 
@@ -242,6 +343,8 @@ impl Nodes {
             .is_some_and(|n| n.connection == connection)
         {
             state.online.remove(id);
+            drop(state);
+            self.changed.notify_waiters();
             return true;
         }
         false
@@ -250,6 +353,17 @@ impl Nodes {
     fn deliver(&self, id: &str, message: FromNode) {
         let (job, event) = match message {
             FromNode::Ping => return,
+            FromNode::Solved => {
+                let mut state = self.state();
+                state
+                    .resting
+                    .retain(|node, (_, reason)| node != id || *reason != CAPTCHA_REASON);
+                state.strikes.remove(id);
+                drop(state);
+                // Searches waiting out the rest go on at once.
+                self.changed.notify_waiters();
+                return;
+            }
             FromNode::Ack { job } => (job, Event::Ack),
             FromNode::Result {
                 job,
@@ -266,8 +380,8 @@ impl Nodes {
             ),
         };
         let state = self.state();
-        if let Some(sender) = state.online.get(id).and_then(|n| n.jobs.get(&job)) {
-            let _ = sender.send(event);
+        if let Some(running) = state.online.get(id).and_then(|n| n.jobs.get(&job)) {
+            let _ = running.events.send(event);
         }
     }
 
@@ -286,66 +400,166 @@ impl Nodes {
         })
     }
 
-    /// Hand the command to an idle node that has not been tried yet. A resting
-    /// node is one Google turned away, so it still takes other work.
-    fn assign(&self, mut command: Value, tried: &[String]) -> Option<Job<'_>> {
+    /// Hand the command to the best node that is free. For Google that is one not resting,
+    /// not asked a question a moment ago and not busy with one; a resting node is one Google
+    /// turned away, so it still takes other work. `failed` counts what each node has failed
+    /// in this search, and a node that has failed `per_node` times is left out.
+    fn assign(
+        &self,
+        mut command: Value,
+        failed: &HashMap<String, u32>,
+        per_node: u32,
+    ) -> Assigned<'_> {
         let google = command["type"] == "search";
         let mut state = self.state();
         let now = Instant::now();
         state.resting.retain(|_, (until, _)| *until > now);
-        let id = state
-            .online
-            .iter()
-            .filter(|(id, _)| !(tried.contains(id) || google && state.resting.contains_key(*id)))
-            .min_by_key(|(_, n)| (n.jobs.len(), u64::MAX - n.connection))
-            .map(|(id, _)| id.clone())?;
+        state.spaced.retain(|_, until| *until > now);
+        let mut best: Option<(String, (u32, usize, u64))> = None;
+        let mut until: Option<Instant> = None;
+        let (mut usable, mut open, mut rest) = (false, false, false);
+        for (id, node) in &state.online {
+            let failures = failed.get(id).copied().unwrap_or(0);
+            if failures >= per_node {
+                continue;
+            }
+            usable = true;
+            if google {
+                if node.jobs.values().any(|running| running.google) {
+                    open = true;
+                    continue;
+                }
+                let resting = state.resting.get(id).map(|(end, _)| *end);
+                let free_at = resting
+                    .into_iter()
+                    .chain(state.spaced.get(id).copied())
+                    .max();
+                if let Some(at) = free_at {
+                    until = Some(until.map_or(at, |first| first.min(at)));
+                    rest |= resting.is_some();
+                    continue;
+                }
+            }
+            let key = (failures, node.jobs.len(), u64::MAX - node.connection);
+            if best.as_ref().is_none_or(|(_, better)| key < *better) {
+                best = Some((id.clone(), key));
+            }
+        }
+        let Some((id, _)) = best else {
+            return if usable {
+                Assigned::Wait {
+                    until,
+                    open,
+                    why: if rest {
+                        "every connected browser is resting"
+                    } else {
+                        "every connected browser is busy"
+                    },
+                }
+            } else if state.online.is_empty() {
+                Assigned::Offline
+            } else {
+                Assigned::NoNode
+            };
+        };
         state.counter += 1;
         let job = state.counter;
-        let node = state.online.get_mut(&id)?;
-        let (sender, events) = mpsc::unbounded_channel();
-        node.jobs.insert(job, sender);
+        let Some(node) = state.online.get_mut(&id) else {
+            return Assigned::Offline;
+        };
+        let (events, receiver) = mpsc::unbounded_channel();
+        node.jobs.insert(job, Running { events, google });
         command["job"] = job.into();
         let _ = node.outbox.send(command.to_string());
-        Some(Job {
+        Assigned::Job(Job {
             nodes: self,
             name: node.name.clone(),
             node: id,
             id: job,
-            events,
+            google,
+            events: receiver,
         })
     }
 
     pub async fn search(&self, query: &str) -> Result<Answer> {
-        let command = json!({"type":"search","query":format!("{query}{ANSWER_STYLE}")});
-        let (name, markdown, citations) = self.run(command).await?;
+        let shaped = shape(query);
+        let asked = shaped.for_google();
+        let command = json!({
+            "type": "search",
+            "query": format!("{}{ANSWER_STYLE}", if asked.is_empty() { query } else { &asked }),
+        });
+        let (node, markdown, citations) = self.run(command, &GOOGLE).await?;
+        let sources = shaped.sources(&citations);
+        // Words cannot hold Google to a site as `site:` did. An answer that cites
+        // none of the sites asked for is the wrong one, so another search answers.
+        ensure!(
+            shaped.include.is_empty() || sources.iter().any(|u| on_any(u, &shaped.include)),
+            "Google AI Mode cited nothing from {}",
+            shaped.include.join(", ")
+        );
         Ok(Answer {
-            text: google_answer(&name, &markdown, &citations),
+            text: google_answer(&markdown, &sources),
+            node,
         })
     }
 
     /// A Reddit thread, or one reply in it, as a connected browser shows it.
     pub async fn reddit(&self, post: &str, comment: Option<&str>) -> Result<String> {
         let command = json!({"type":"reddit","post":post,"comment":comment});
-        Ok(self.run(command).await?.1)
+        Ok(self.run(command, &REDDIT).await?.1)
     }
 
-    /// Try nodes until one returns text, with its name and the links it cited.
-    async fn run(&self, command: Value) -> Result<(String, String, Vec<String>)> {
-        let end = Instant::now() + NODES;
-        let mut tried = Vec::new();
+    /// Ask nodes until one returns text, with its name and the links it cited. A search
+    /// that nothing can take yet waits for a node to free up or a rest to end, as long as
+    /// that comes before its deadline; waiting longer would only delay the fallback.
+    async fn run(&self, command: Value, limits: &Limits) -> Result<(String, String, Vec<String>)> {
+        let end = Instant::now() + limits.patience;
+        let mut failed = HashMap::new();
         let mut failure = anyhow!("no browser is connected");
-        while Instant::now() + ACK < end {
-            let Some(mut job) = self.assign(command.clone(), &tried) else {
-                if tried.is_empty() && !self.state().online.is_empty() {
-                    failure = anyhow!("every connected browser is resting");
+        let mut tries = 0;
+        let mut reconnect_by = None;
+        while Instant::now() + ACK < end && tries < limits.tries {
+            // Listening before looking, so that a change in between is not missed.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (until, open) = match self.assign(command.clone(), &failed, limits.per_node) {
+                Assigned::NoNode => break,
+                Assigned::Offline => {
+                    // Only a browser lost during this search is waited for.
+                    let by = *reconnect_by.get_or_insert(Instant::now() + RECONNECT);
+                    if tries == 0 || Instant::now() >= by {
+                        break;
+                    }
+                    (Some(by), false)
                 }
-                break;
+                Assigned::Job(mut job) => {
+                    tries += 1;
+                    reconnect_by = None;
+                    match self.wait(&mut job, end).await {
+                        Ok((markdown, citations)) => {
+                            return Ok((job.name.clone(), markdown, citations));
+                        }
+                        Err(e) => {
+                            let silent = e.downcast_ref::<Silent>().is_some();
+                            *failed.entry(job.node.clone()).or_insert(0) +=
+                                if silent { limits.per_node } else { 1 };
+                            failure = e.context(job.name.clone());
+                        }
+                    }
+                    continue;
+                }
+                Assigned::Wait { until, open, why } => {
+                    if tries == 0 {
+                        failure = anyhow!(why);
+                    }
+                    (until, open)
+                }
             };
-            tried.push(job.node.clone());
-            match self.wait(&mut job, end).await {
-                Ok((markdown, citations)) => return Ok((job.name.clone(), markdown, citations)),
-                Err(e) => failure = e.context(job.name.clone()),
+            if !open && until.is_none_or(|at| at >= end) {
+                break;
             }
+            let _ = timeout_at(until.map_or(end, |at| at.min(end)), changed).await;
         }
         Err(failure)
     }
@@ -356,9 +570,14 @@ impl Nodes {
             Ok(Some(Event::Ack)) => {}
             Ok(Some(done @ Event::Done { .. })) => return self.finish(job, done),
             Ok(None) => bail!("disconnected"),
-            Err(_) => bail!("did not respond"),
+            Err(_) => return Err(Silent.into()),
         }
-        let deadline = end.min(start + ATTEMPT);
+        // A question for Google is given its time even when the wait is over.
+        let deadline = if job.google {
+            start + ATTEMPT
+        } else {
+            end.min(start + ATTEMPT)
+        };
         loop {
             match timeout_at(deadline, job.events.recv()).await {
                 Ok(Some(Event::Ack)) => {}
@@ -379,29 +598,59 @@ impl Nodes {
             bail!("unexpected reply");
         };
         if let Some(error) = error {
-            let rest = match error.as_str() {
-                "captcha" => Some((CAPTCHA_REST, "Google asked for a CAPTCHA")),
-                "quota" => Some((QUOTA_REST, "Google AI Mode usage limit reached")),
-                _ => None,
+            let mut state = self.state();
+            let now = Instant::now();
+            let resting = state
+                .resting
+                .get(&job.node)
+                .is_some_and(|(until, _)| *until > now);
+            let (length, reason) = match error.as_str() {
+                "captcha" if resting => bail!("{CAPTCHA_REASON}"),
+                "captcha" => {
+                    // A rest that is already running covers the searches that were under way with it.
+                    let strikes = state.strikes.entry(job.node.clone()).or_insert(0);
+                    *strikes += 1;
+                    (rest_after(*strikes), CAPTCHA_REASON)
+                }
+                "quota" => (QUOTA_REST, "Google AI Mode usage limit reached"),
+                _ => bail!(
+                    "extension error: {}",
+                    error.chars().take(100).collect::<String>()
+                ),
             };
-            if let Some((length, reason)) = rest {
-                self.state().resting.insert(
-                    job.node.clone(),
-                    (Instant::now() + length, reason.to_owned()),
-                );
-                bail!("{reason}");
-            }
-            bail!(
-                "extension error: {}",
-                error.chars().take(100).collect::<String>()
-            );
+            state
+                .resting
+                .insert(job.node.clone(), (now + length, reason.to_owned()));
+            bail!("{reason}");
         }
         ensure!(
             !without_page_chrome(&markdown, &[]).is_empty(),
             "empty answer"
         );
+        // Google is answering, so an earlier CAPTCHA no longer counts.
+        let mut state = self.state();
+        state.strikes.remove(&job.node);
+        state
+            .resting
+            .retain(|node, (_, reason)| *node != job.node || *reason != CAPTCHA_REASON);
+        // Now and then AI Mode shows only the web results it found, with nothing written.
+        ensure!(!is_results_list(&markdown), "no written answer");
         Ok((markdown, citations))
     }
+}
+
+/// Whether Google gave only its list of web results ("10 sites", then "Here are top web
+/// results for exploring this topic"), which the extension asks for in English.
+fn is_results_list(markdown: &str) -> bool {
+    let start: String = markdown.chars().take(300).collect();
+    start.contains("top web results for exploring this topic")
+}
+
+/// How long a node rests after its `strikes`th CAPTCHA in a row.
+fn rest_after(strikes: u32) -> Duration {
+    CAPTCHA_REST
+        .saturating_mul(1 << strikes.saturating_sub(1).min(10))
+        .min(CAPTCHA_REST_MAX)
 }
 
 fn excluded(url: &str) -> bool {
@@ -451,78 +700,333 @@ fn without_page_chrome(markdown: &str, sources: &[&str]) -> String {
     text.trim().to_owned()
 }
 
-fn google_answer(node: &str, markdown: &str, citations: &[String]) -> String {
-    let sources: Vec<&str> = citations
-        .iter()
-        .map(String::as_str)
-        .filter(|u| !excluded(u))
-        .take(20)
-        .collect();
-    let markdown = without_page_chrome(markdown, &sources);
-    let mut text = format!("Source: Google AI Mode, via {node}\n\n{markdown}");
+/// The answer, then its sources as a numbered list. Nothing says where it came from.
+fn google_answer(markdown: &str, sources: &[&str]) -> String {
+    let mut text = without_page_chrome(markdown, sources);
     for (i, url) in sources.iter().enumerate() {
-        if i == 0 {
-            text.push_str("\n\nSources\n");
-        }
-        text.push_str(&format!("[{}] {url}\n", i + 1));
+        text.push_str(if i == 0 { "\n\n" } else { "\n" });
+        text.push_str(&format!("[{}] {url}", i + 1));
     }
-    format!("{}\n\n{READ_SOURCES}\n", text.trim_end())
+    text
 }
 
-/// `site:` is a Google operator; Parallel takes domains as a setting instead.
-fn parallel_request(query: &str) -> Value {
-    let (sites, words): (Vec<_>, Vec<_>) = query
-        .split_whitespace()
-        .partition(|w| w.len() > 5 && w.starts_with("site:"));
-    let words = if words.is_empty() {
-        query.to_owned()
-    } else {
-        words.join(" ")
-    };
-    let sites: Vec<_> = sites
+/// Google's operators, which a search is rid of before Google gets it.
+const OPERATORS: [&str; 15] = [
+    "site",
+    "inurl",
+    "intitle",
+    "intext",
+    "allinurl",
+    "allintitle",
+    "allintext",
+    "inanchor",
+    "filetype",
+    "ext",
+    "before",
+    "after",
+    "related",
+    "cache",
+    "link",
+];
+
+/// A search in plain words, and the sites it was limited to.
+///
+/// People rarely type operators, so Google takes them for a bot: in a week of use
+/// 41% of the searches with `site:` met a CAPTCHA, against 3% of those without. The
+/// domain goes into the words instead, which Google follows most of the time, and
+/// an answer that cites none of the sites is thrown away (see `Nodes::search`).
+#[derive(Debug, Default, PartialEq)]
+struct Shaped {
+    words: String,
+    include: Vec<String>,
+    exclude: Vec<String>,
+    /// From `after:`, as a date, for the search that takes it as a setting.
+    after: Option<String>,
+}
+
+/// The words of a query, kept whole inside quotes.
+fn words_of(query: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    for c in query.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                word.push(c);
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// The host a `site:` value names, when it names one.
+fn domain(value: &str) -> Option<String> {
+    let value = value.trim_matches('"').to_ascii_lowercase();
+    let value = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+        .unwrap_or(&value);
+    let host = value.split(['/', '?', '#']).next()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let valid = host.len() <= 100
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    valid.then(|| host.to_owned())
+}
+
+fn date(value: &str) -> Option<String> {
+    let value = value.trim_matches('"');
+    let full = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok();
+    let year = || chrono::NaiveDate::parse_from_str(&format!("{value}-01-01"), "%Y-%m-%d").ok();
+    full.or_else(year).map(|d| d.to_string())
+}
+
+/// Drops the parentheses that no longer have a partner, outside quotes.
+fn balanced(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut keep = vec![true; chars.len()];
+    let mut open = Vec::new();
+    let mut quoted = false;
+    for (i, c) in chars.iter().enumerate() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => open.push(i),
+            ')' if !quoted && open.pop().is_none() => keep[i] = false,
+            _ => {}
+        }
+    }
+    for i in open {
+        keep[i] = false;
+    }
+    chars
         .iter()
-        .filter_map(|s| s[5..].split('/').next())
-        .filter(|s| s.contains('.'))
-        .collect();
-    let policy = if sites.is_empty() {
-        json!({"exclude_domains":["medium.com"]})
-    } else {
-        json!({"include_domains":sites})
-    };
-    json!({
-        "objective": words,
-        "search_queries": [words.chars().take(200).collect::<String>()],
-        "mode": "advanced",
-        "max_chars_total": 12_000,
-        "advanced_settings": {"max_results": 8, "source_policy": policy},
+        .zip(keep)
+        .filter_map(|(c, keep)| keep.then_some(*c))
+        .collect()
+}
+
+/// An operator can hold another (`after:site:x.com`), which only shows once the first
+/// is gone, so the words are shaped again until nothing more comes out.
+fn shape(query: &str) -> Shaped {
+    let mut shaped = shape_once(query);
+    for _ in 0..4 {
+        let inner = shape_once(&shaped.words);
+        if inner.words == shaped.words {
+            break;
+        }
+        shaped.words = inner.words;
+        for (all, found) in [
+            (&mut shaped.include, inner.include),
+            (&mut shaped.exclude, inner.exclude),
+        ] {
+            for site in found {
+                if !all.contains(&site) {
+                    all.push(site);
+                }
+            }
+        }
+        shaped.after = shaped.after.or(inner.after);
+    }
+    shaped
+}
+
+fn shape_once(query: &str) -> Shaped {
+    let mut shaped = Shaped::default();
+    let mut words: Vec<String> = Vec::new();
+    for word in words_of(query) {
+        let body = word.trim_start_matches('(');
+        let lead = &word[..word.len() - body.len()];
+        let core = body.trim_end_matches(')');
+        let trail = &body[core.len()..];
+        let (negated, rest) = core.strip_prefix('-').map_or((false, core), |r| (true, r));
+        let operator = rest.split_once(':').and_then(|(name, value)| {
+            let name = name.to_ascii_lowercase();
+            (OPERATORS.contains(&name.as_str()) && !value.trim_matches('"').is_empty())
+                .then_some((name, value))
+        });
+        let Some((name, value)) = operator else {
+            words.push(word);
+            continue;
+        };
+        let plain = value.trim_matches('"');
+        match (name.as_str(), negated) {
+            ("site", false) => {
+                if let Some(site) = domain(value).filter(|s| !shaped.include.contains(s)) {
+                    shaped.include.push(site);
+                }
+            }
+            ("site", true) => {
+                if let Some(site) = domain(value).filter(|s| !shaped.exclude.contains(s)) {
+                    shaped.exclude.push(site);
+                }
+            }
+            (_, true) | ("cache" | "link", _) => {}
+            ("after", false) => {
+                shaped.after = date(value);
+                words.push(format!("{lead}after {plain}{trail}"));
+            }
+            ("before", false) => words.push(format!("{lead}before {plain}{trail}")),
+            ("related", false) => words.push(format!("{lead}similar to {plain}{trail}")),
+            // filetype:pdf, intitle:"two words" and the like keep what they look for.
+            _ => words.push(format!("{lead}{value}{trail}")),
+        }
+    }
+    // What an operator left between two connectors, or at an end, goes with it.
+    let mut kept: Vec<String> = Vec::new();
+    for word in words {
+        let connector = matches!(word.as_str(), "OR" | "|");
+        if connector && kept.last().is_none_or(|last| last == "OR" || last == "|") {
+            continue;
+        }
+        kept.push(word);
+    }
+    while kept.last().is_some_and(|w| w == "OR" || w == "|") {
+        kept.pop();
+    }
+    shaped.words = balanced(&kept.join(" ")).trim().to_owned();
+    shaped
+}
+
+impl Shaped {
+    /// The search as Google gets it: the sites first, in words.
+    fn for_google(&self) -> String {
+        let sites = match self.include.as_slice() {
+            [] => String::new(),
+            [one] => one.clone(),
+            many => format!("({})", many.join(" OR ")),
+        };
+        [sites.as_str(), self.words.as_str()]
+            .iter()
+            .filter(|part| !part.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The links an answer cites that were not ruled out, at most twenty.
+    fn sources<'a>(&self, citations: &'a [String]) -> Vec<&'a str> {
+        citations
+            .iter()
+            .map(String::as_str)
+            .filter(|u| !excluded(u) && !on_any(u, &self.exclude))
+            .take(20)
+            .collect()
+    }
+}
+
+/// Whether a link is on one of the sites or their subdomains.
+fn on_any(url: &str, sites: &[String]) -> bool {
+    Url::parse(url).ok().is_some_and(|u| {
+        u.host_str().is_some_and(|host| {
+            let host = host.strip_prefix("www.").unwrap_or(host);
+            sites
+                .iter()
+                .any(|site| host == site || host.ends_with(&format!(".{site}")))
+        })
     })
 }
 
-fn parallel_answer(reason: &str, response: &Value) -> Result<String> {
+/// Words that add nothing to a keyword query.
+const FILLER: [&str; 24] = [
+    "a", "an", "and", "are", "can", "do", "does", "for", "how", "i", "in", "is", "of", "on", "or",
+    "should", "the", "to", "what", "when", "which", "who", "why", "with",
+];
+
+/// Parallel wants keywords of 3 to 6 words and the question in full as the objective,
+/// and warns against sending one text as both.
+fn parallel_request(query: &str) -> Value {
+    let shaped = shape(query);
+    let words = if !shaped.words.is_empty() {
+        shaped.words.clone()
+    } else if !shaped.include.is_empty() {
+        shaped.include.join(" ")
+    } else {
+        query.trim().to_owned()
+    };
+    let all: Vec<&str> = words.split_whitespace().collect();
+    let keywords: Vec<&str> = if all.len() > 6 {
+        let main: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|w| !FILLER.contains(&w.to_ascii_lowercase().as_str()))
+            .collect();
+        if main.len() >= 3 { main } else { all.clone() }
+    } else {
+        all.clone()
+    };
+    let keywords: String = keywords
+        .iter()
+        .take(6)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect();
+    let mut policy = json!({});
+    if !shaped.include.is_empty() {
+        policy["include_domains"] = json!(shaped.include);
+    }
+    let mut exclude = shaped.exclude.clone();
+    if !shaped.include.iter().any(|s| s == "medium.com") {
+        exclude.push("medium.com".to_owned());
+    }
+    policy["exclude_domains"] = json!(exclude);
+    if let Some(after) = &shaped.after {
+        policy["after_date"] = json!(after);
+    }
+    let mut request = json!({
+        "search_queries": [keywords],
+        // Fast answers in about a second for a fifth of the price, and this is only the fallback.
+        "mode": "fast",
+        "max_chars_total": 6_000,
+        "advanced_settings": {"max_results": 6, "source_policy": policy},
+    });
+    if words.split_whitespace().count() > keywords.split_whitespace().count() {
+        request["objective"] = json!(words.chars().take(5_000).collect::<String>());
+    }
+    request
+}
+
+/// Each result as its title, its link and what the page says, with nothing around them.
+fn parallel_answer(response: &Value) -> Result<String> {
     let results = response["results"]
         .as_array()
         .context("Parallel returned no result list")?;
     ensure!(!results.is_empty(), "Parallel found no results");
-    let mut text = format!(
-        "Source: Parallel Search, because Google AI Mode was unavailable ({reason}). These are page excerpts, not a summary.\n"
-    );
+    let mut blocks = Vec::new();
     for (i, result) in results.iter().enumerate() {
         let url = result["url"].as_str().unwrap_or_default();
         // Titles can arrive with line breaks and indentation from the page.
         let title = result["title"].as_str().unwrap_or_default();
         let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-        text.push_str(&format!("\n[{}] {title}\n{url}\n", i + 1));
+        let mut block = format!("[{}] {title}\n{url}", i + 1);
         if let Some(date) = result["publish_date"].as_str() {
-            text.push_str(&format!("Published: {date}\n"));
+            block.push_str(&format!(" · {date}"));
         }
         for excerpt in result["excerpts"].as_array().into_iter().flatten() {
             if let Some(excerpt) = excerpt.as_str() {
-                text.push_str(&format!("\n{}\n", excerpt.trim()));
+                block.push_str(&format!("\n{}", without_anchors(excerpt.trim())));
             }
         }
+        blocks.push(block);
     }
-    text.push_str(&format!("\n{READ_SOURCES}\n"));
-    Ok(text)
+    Ok(blocks.join("\n\n"))
 }
 
 pub async fn parallel(
@@ -546,9 +1050,9 @@ pub async fn parallel(
     let status = response.status();
     ensure!(
         status.is_success(),
-        "Search failed: Google AI Mode was unavailable ({reason}) and Parallel Search returned HTTP {status}"
+        "Search failed: {reason}; Parallel returned HTTP {status}"
     );
-    parallel_answer(reason, &response.json().await?)
+    parallel_answer(&response.json().await?)
 }
 
 #[cfg(test)]
@@ -573,8 +1077,27 @@ mod tests {
         inbox
     }
 
+    /// The job the command becomes, if a node is free to take it now.
+    fn take<'a>(nodes: &'a Nodes, command: Value, failed: &[&str]) -> Option<Job<'a>> {
+        let failed = failed.iter().map(|id| ((*id).to_owned(), 1)).collect();
+        match nodes.assign(command, &failed, 1) {
+            Assigned::Job(job) => Some(job),
+            _ => None,
+        }
+    }
+
+    /// The next command the node is given, skipping the cancels of jobs that are over.
+    async fn command(inbox: &mut mpsc::UnboundedReceiver<String>) -> Value {
+        loop {
+            let message: Value = serde_json::from_str(&inbox.recv().await.unwrap()).unwrap();
+            if message["type"] != "cancel" {
+                return message;
+            }
+        }
+    }
+
     async fn job(inbox: &mut mpsc::UnboundedReceiver<String>) -> u64 {
-        let message: Value = serde_json::from_str(&inbox.recv().await.unwrap()).unwrap();
+        let message = command(inbox).await;
         assert!(
             message["query"].is_null()
                 || message["query"].as_str().unwrap().ends_with(ANSWER_STYLE)
@@ -590,12 +1113,12 @@ mod tests {
         let nodes = Nodes::default();
         assert!(db::saw_node(&db, "a", "Laptop", "1").await.unwrap());
         let mut inbox = join(&nodes, "a");
-        let mut pending = nodes.assign(json!({"type":"search"}), &[]).unwrap();
+        let mut pending = take(&nodes, json!({"type":"search"}), &[]).unwrap();
         job(&mut inbox).await;
         nodes.remove(&db, "a").await.unwrap();
         assert!(inbox.recv().await.is_none());
         assert!(pending.events.recv().await.is_none());
-        assert!(nodes.assign(json!({"type":"search"}), &[]).is_none());
+        assert!(take(&nodes, json!({"type":"search"}), &[]).is_none());
         assert!(!db::saw_node(&db, "a", "Laptop", "1").await.unwrap());
         assert!(db::saw_node(&db, "b", "Laptop", "2").await.unwrap());
         assert_eq!(
@@ -618,12 +1141,36 @@ mod tests {
             nodes.deliver("laptop", FromNode::Ack { job: id });
             nodes.deliver("laptop", result(id, "Hello", None));
         });
-        assert_eq!(
-            answer.unwrap().text,
-            format!(
-                "Source: Google AI Mode, via laptop\n\nHello\n\nSources\n[1] https://example.com/a\n\n{READ_SOURCES}\n"
-            )
-        );
+        let answer = answer.unwrap();
+        // The answer and its sources, and nothing about where it came from.
+        assert_eq!(answer.text, "Hello\n\n[1] https://example.com/a");
+        assert_eq!(answer.node, "laptop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_site_asked_for_must_be_cited() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let (answer, ()) = tokio::join!(nodes.search("rust async site:example.com"), async {
+            let message = command(&mut laptop).await;
+            // Google gets the site as a word, not as an operator.
+            assert_eq!(
+                message["query"],
+                format!("example.com rust async{ANSWER_STYLE}")
+            );
+            let id = message["job"].as_u64().unwrap();
+            nodes.deliver("laptop", FromNode::Ack { job: id });
+            nodes.deliver("laptop", result(id, "Hello", None));
+        });
+        assert!(answer.unwrap().text.ends_with("[1] https://example.com/a"));
+
+        let (answer, ()) = tokio::join!(nodes.search("rust async site:docs.rs"), async {
+            let id = job(&mut laptop).await;
+            nodes.deliver("laptop", FromNode::Ack { job: id });
+            nodes.deliver("laptop", result(id, "Hello", None));
+        });
+        let error = answer.err().unwrap().to_string();
+        assert_eq!(error, "Google AI Mode cited nothing from docs.rs");
     }
 
     #[tokio::test(start_paused = true)]
@@ -635,7 +1182,7 @@ mod tests {
             (Instant::now() + CAPTCHA_REST, "CAPTCHA".to_owned()),
         );
         let (thread, ()) = tokio::join!(nodes.reddit("abc", None), async {
-            let message: Value = serde_json::from_str(&laptop.recv().await.unwrap()).unwrap();
+            let message = command(&mut laptop).await;
             assert_eq!(message["type"], "reddit");
             assert_eq!(message["post"], "abc");
             let id = message["job"].as_u64().unwrap();
@@ -685,42 +1232,468 @@ mod tests {
             let id = job(&mut old).await;
             nodes.deliver("desktop", result(id, "From the other one", None));
         });
-        assert!(answer.unwrap().text.contains("via desktop"));
-        assert_eq!(nodes.status("laptop")["resting_seconds"], 1800);
+        assert_eq!(answer.unwrap().node, "desktop");
+        assert_eq!(nodes.status("laptop")["resting_seconds"], 60);
 
         // Reconnecting does not end the rest.
         let _again = join(&nodes, "laptop");
-        assert!(
-            nodes
-                .assign(json!({"type":"search"}), &["desktop".to_owned()])
-                .is_none()
-        );
+        assert!(take(&nodes, json!({"type":"search"}), &["desktop"]).is_none());
     }
 
     #[test]
-    fn site_operators_become_domains() {
-        let request = parallel_request("rust async site:docs.rs/tokio");
-        assert_eq!(request["objective"], "rust async");
+    fn each_captcha_in_a_row_doubles_the_rest() {
+        let minutes: Vec<u64> = (1..=8).map(|n| rest_after(n).as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 30, 30, 30]);
+        // Many in a row must not overflow.
+        assert_eq!(rest_after(u32::MAX), CAPTCHA_REST_MAX);
+    }
+
+    /// Lets the search under test take in what it was just sent, without time passing.
+    async fn settle() {
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The next question for Google, answered with `outcome`: a CAPTCHA, another error or text.
+    async fn reply(
+        nodes: &Nodes,
+        inbox: &mut mpsc::UnboundedReceiver<String>,
+        outcome: Result<&str, &str>,
+    ) {
+        let id = job(inbox).await;
+        nodes.deliver("laptop", FromNode::Ack { job: id });
+        match outcome {
+            Ok(text) => nodes.deliver("laptop", result(id, text, None)),
+            Err(error) => nodes.deliver("laptop", result(id, "", Some(error))),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browser_that_drops_and_comes_back_is_waited_for() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
+            let id = job(&mut laptop).await;
+            nodes.deliver("laptop", FromNode::Ack { job: id });
+            // The connection ends in the middle of the question, and returns a few seconds later.
+            let connection = nodes.state().online["laptop"].connection;
+            assert!(nodes.leave("laptop", connection));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let mut again = join(&nodes, "laptop");
+            reply(&nodes, &mut again, Ok("Hello")).await;
+        });
+        assert_eq!(answer.unwrap().node, "laptop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browser_that_does_not_come_back_is_given_up_on() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let start = Instant::now();
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
+            let id = job(&mut laptop).await;
+            nodes.deliver("laptop", FromNode::Ack { job: id });
+            let connection = nodes.state().online["laptop"].connection;
+            assert!(nodes.leave("laptop", connection));
+        });
+        assert_eq!(
+            format!("{:#}", answer.err().unwrap()),
+            "laptop: disconnected"
+        );
+        assert_eq!(start.elapsed(), RECONNECT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_search_waits_out_a_captcha_rest_and_asks_again() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let start = Instant::now();
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
+            reply(&nodes, &mut laptop, Err("captcha")).await;
+            settle().await;
+            assert_eq!(nodes.status("laptop")["resting_seconds"], 60);
+            // Asked again only once the rest is over.
+            reply(&nodes, &mut laptop, Ok("Hello")).await;
+        });
+        assert_eq!(answer.unwrap().node, "laptop");
+        assert!(start.elapsed() >= CAPTCHA_REST);
+        // Google answered, so the rest and the count are over.
+        assert!(nodes.status("laptop")["resting_seconds"].is_null());
+        assert!(nodes.state().strikes.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rests_grow_until_google_answers_or_the_person_solves_it() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let start = Instant::now();
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
+            reply(&nodes, &mut laptop, Err("captcha")).await;
+            settle().await;
+            assert_eq!(nodes.status("laptop")["resting_seconds"], 60);
+            reply(&nodes, &mut laptop, Err("captcha")).await;
+            settle().await;
+            assert_eq!(nodes.status("laptop")["resting_seconds"], 120);
+            reply(&nodes, &mut laptop, Ok("Hello")).await;
+        });
+        assert!(answer.is_ok());
+        // A minute, then two, and the pauses between questions.
+        assert!(start.elapsed() >= 3 * CAPTCHA_REST);
+        assert!(start.elapsed() < Duration::from_secs(PATIENCE_SECS));
+
+        // An answer starts the count over.
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
+            reply(&nodes, &mut laptop, Err("captcha")).await;
+            settle().await;
+            assert_eq!(nodes.status("laptop")["resting_seconds"], 60);
+            reply(&nodes, &mut laptop, Ok("Hello")).await;
+        });
+        assert!(answer.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn solving_the_captcha_ends_the_wait_at_once() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let start = Instant::now();
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
+            reply(&nodes, &mut laptop, Err("captcha")).await;
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            nodes.deliver("laptop", FromNode::Solved);
+            reply(&nodes, &mut laptop, Ok("Hello")).await;
+        });
+        assert!(answer.is_ok());
+        assert!(start.elapsed() < CAPTCHA_REST);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rest_longer_than_the_patience_is_not_waited_for() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let start = Instant::now();
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
+            let id = job(&mut laptop).await;
+            nodes.deliver("laptop", FromNode::Ack { job: id });
+            nodes.deliver("laptop", result(id, "", Some("quota")));
+        });
+        // Hours of rest: another search answers right away.
+        assert_eq!(
+            format!("{:#}", answer.err().unwrap()),
+            "laptop: Google AI Mode usage limit reached"
+        );
+        assert!(start.elapsed() < ACK);
+        assert_eq!(nodes.status("laptop")["resting_seconds"], 6 * 3600);
+        // A CAPTCHA solved elsewhere does not end it.
+        nodes.deliver("laptop", FromNode::Solved);
+        assert_eq!(nodes.status("laptop")["resting_seconds"], 6 * 3600);
+        // And a new search does not even ask.
+        let error = nodes.search("q").await.err().unwrap();
+        assert_eq!(error.to_string(), "every connected browser is resting");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_question_is_asked_again_a_few_times() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let start = Instant::now();
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
+            reply(&nodes, &mut laptop, Err("no_answer")).await;
+            settle().await;
+            // Not a rest: only a pause between questions.
+            assert!(nodes.status("laptop")["resting_seconds"].is_null());
+            reply(&nodes, &mut laptop, Ok("Hello")).await;
+        });
+        assert!(answer.is_ok());
+        assert!(start.elapsed() >= GAP && start.elapsed() < CAPTCHA_REST);
+
+        let (answer, ()) = tokio::join!(nodes.search("another"), async {
+            for _ in 0..TRIES {
+                reply(&nodes, &mut laptop, Err("no_answer")).await;
+            }
+        });
+        assert_eq!(
+            format!("{:#}", answer.err().unwrap()),
+            "laptop: extension error: no_answer"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_of_web_results_is_not_an_answer() {
+        let list = "10 sites\n\n### Here are top web results for exploring this topic:\n\nStack Overflow·https://stackoverflow.com\n\nYour solution is pretty good";
+        assert!(is_results_list(list));
+        assert!(!is_results_list(
+            "Tokio runs blocking work on its own pool."
+        ));
+
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
+            reply(&nodes, &mut laptop, Ok(list)).await;
+            reply(&nodes, &mut laptop, Ok("Written this time")).await;
+        });
+        assert!(answer.unwrap().text.starts_with("Written this time"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_is_asked_one_question_at_a_time_with_a_pause_between() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let (first, second, ()) = tokio::join!(nodes.search("one"), nodes.search("two"), async {
+            let first = command(&mut laptop).await;
+            let id = first["job"].as_u64().unwrap();
+            nodes.deliver("laptop", FromNode::Ack { job: id });
+            // The second waits: nothing is sent while the first is out.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert!(laptop.try_recv().is_err());
+            nodes.deliver("laptop", result(id, "One", None));
+            let answered = Instant::now();
+            let next = command(&mut laptop).await;
+            let waited = answered.elapsed();
+            assert!(waited >= GAP && waited < GAP + Duration::from_millis(GAP_SPREAD_MS));
+            let id = next["job"].as_u64().unwrap();
+            nodes.deliver("laptop", FromNode::Ack { job: id });
+            nodes.deliver("laptop", result(id, "Two", None));
+        });
+        assert!(first.is_ok() && second.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn searches_spread_over_the_nodes_that_are_free() {
+        let nodes = Nodes::default();
+        let mut desktop = join(&nodes, "desktop");
+        let mut laptop = join(&nodes, "laptop");
+        let start = Instant::now();
+        let (one, two, ()) = tokio::join!(nodes.search("one"), nodes.search("two"), async {
+            // Both are asked at once, one question each.
+            let first = command(&mut laptop).await;
+            let second = command(&mut desktop).await;
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            for (id, node, text) in [(&first, "laptop", "One"), (&second, "desktop", "Two")] {
+                let id = id["job"].as_u64().unwrap();
+                nodes.deliver(node, FromNode::Ack { job: id });
+                nodes.deliver(node, result(id, text, None));
+            }
+        });
+        assert!(one.is_ok() && two.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reddit_is_not_held_up_by_a_question_for_google() {
+        let nodes = Nodes::default();
+        let mut laptop = join(&nodes, "laptop");
+        let (_search, thread, ()) =
+            tokio::join!(nodes.search("q"), nodes.reddit("abc", None), async {
+                let first = command(&mut laptop).await;
+                let second = command(&mut laptop).await;
+                let (search, reddit) = if first["type"] == "search" {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                assert_eq!(reddit["type"], "reddit");
+                nodes.deliver(
+                    "laptop",
+                    result(reddit["job"].as_u64().unwrap(), "# Title", None),
+                );
+                let id = search["job"].as_u64().unwrap();
+                nodes.deliver("laptop", FromNode::Ack { job: id });
+                nodes.deliver("laptop", result(id, "Hello", None));
+            });
+        assert_eq!(thread.unwrap(), "# Title");
+    }
+
+    #[test]
+    fn pauses_between_questions_stay_within_their_spread() {
+        for job in 0..10_000 {
+            let pause = gap(job);
+            assert!(pause >= GAP && pause < GAP + Duration::from_millis(GAP_SPREAD_MS));
+        }
+        let distinct: std::collections::HashSet<_> = (0..100).map(gap).collect();
+        assert!(distinct.len() > 50);
+    }
+
+    #[test]
+    fn operators_become_words_and_domains() {
+        let shaped = |q| shape(q);
+        let plain = shaped("how does tokio spawn_blocking work");
+        assert_eq!(plain.words, "how does tokio spawn_blocking work");
+        assert!(plain.include.is_empty() && plain.exclude.is_empty());
+        assert_eq!(plain.for_google(), plain.words);
+
+        let sites = shaped("rust async site:docs.rs/tokio -site:www.pinterest.com");
+        assert_eq!(sites.words, "rust async");
+        assert_eq!(sites.include, ["docs.rs"]);
+        assert_eq!(sites.exclude, ["pinterest.com"]);
+        assert_eq!(sites.for_google(), "docs.rs rust async");
+
+        // A group of sites leaves no connector or parenthesis behind.
+        let group =
+            shaped(r#"(site:a.com OR site:https://b.org/x) "senior engineer" (remote OR hybrid)"#);
+        assert_eq!(group.words, r#""senior engineer" (remote OR hybrid)"#);
+        assert_eq!(group.include, ["a.com", "b.org"]);
+        assert_eq!(
+            group.for_google(),
+            r#"(a.com OR b.org) "senior engineer" (remote OR hybrid)"#
+        );
+        assert_eq!(shaped("(site:a.com rust) go").words, "rust go");
+
+        // The other operators keep what they were looking for.
+        assert_eq!(shaped("filetype:pdf rust book").words, "pdf rust book");
+        assert_eq!(
+            shaped(r#"intitle:"hello world" inurl:blog"#).words,
+            r#""hello world" blog"#
+        );
+        assert_eq!(shaped("rust -intext:go").words, "rust");
+        assert_eq!(
+            shaped("rust after:2025 before:2026-03-01").words,
+            "rust after 2025 before 2026-03-01"
+        );
+        assert_eq!(
+            shaped("rust after:2025").after.as_deref(),
+            Some("2025-01-01")
+        );
+        assert_eq!(shaped("related:docs.rs").words, "similar to docs.rs");
+
+        // Text that only looks like an operator is left alone.
+        for text in [
+            "https://example.com/page",
+            r#""site:docs.rs""#,
+            "the meeting is at 10:30",
+            "what happens after: the update",
+            "site: docs.rs",
+        ] {
+            assert_eq!(shaped(text).words, text, "{text}");
+        }
+        // Wildcards are not domains, and the words are what is left.
+        let wildcard = shaped("jobs site:careers.* remote");
+        assert_eq!(wildcard.words, "jobs remote");
+        assert!(wildcard.include.is_empty());
+        // Nothing left to ask: the caller keeps the original.
+        assert_eq!(shaped("-site:x.com").for_google(), "");
+    }
+
+    /// A deterministic stream of numbers, so a failure can be reproduced.
+    fn noise(seed: &mut u64) -> usize {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 33) as usize
+    }
+
+    #[test]
+    fn no_text_makes_shaping_panic() {
+        let parts = [
+            "site:",
+            "-site:",
+            "OR",
+            "|",
+            "(",
+            ")",
+            "\"",
+            "a",
+            "é",
+            "🙂",
+            " ",
+            " ",
+            ":",
+            "after:",
+            "before:",
+            "2025",
+            "docs.rs",
+            "https://",
+            "/",
+            "*",
+            "filetype:",
+            "pdf",
+            "intitle:",
+            "related:",
+            "-",
+            "x.com",
+            "\u{200b}",
+            "\n",
+        ];
+        let mut seed = 7;
+        for _ in 0..20_000 {
+            let mut query = String::new();
+            for _ in 0..noise(&mut seed) % 14 {
+                query.push_str(parts[noise(&mut seed) % parts.len()]);
+            }
+            let shaped = shape(&query);
+            let asked = shaped.for_google();
+            // What Google is asked has no site operator left in it.
+            let again = shape(&asked);
+            assert!(
+                again.include.is_empty() && again.exclude.is_empty(),
+                "{query:?} -> {asked:?}"
+            );
+            shaped.sources(&["https://docs.rs/x".to_owned(), "not a url".to_owned()]);
+            let request = parallel_request(&query);
+            assert!(request["search_queries"].as_array().unwrap().len() <= 1);
+        }
+    }
+
+    #[test]
+    fn answers_cite_only_the_sources_that_were_not_ruled_out() {
+        let shaped = shape("rust -site:pinterest.com");
+        let cited = vec![
+            "https://a.pinterest.com/x".to_owned(),
+            "https://example.com/1".to_owned(),
+            "https://x.medium.com/2".to_owned(),
+        ];
+        assert_eq!(shaped.sources(&cited), ["https://example.com/1"]);
+        assert!(on_any("https://www.docs.rs/tokio", &["docs.rs".to_owned()]));
+        assert!(on_any("https://sub.docs.rs/", &["docs.rs".to_owned()]));
+        assert!(!on_any("https://notdocs.rs/", &["docs.rs".to_owned()]));
+    }
+
+    #[test]
+    fn site_operators_become_parallel_settings() {
+        let request = parallel_request("rust async site:docs.rs/tokio -site:pinterest.com");
+        assert_eq!(request["search_queries"], json!(["rust async"]));
+        // Short enough to be its own keywords, so it is not also sent as the objective.
+        assert!(request.get("objective").is_none());
         assert_eq!(
             request["advanced_settings"]["source_policy"],
-            json!({"include_domains":["docs.rs"]})
+            json!({"include_domains":["docs.rs"],"exclude_domains":["pinterest.com","medium.com"]})
         );
+        assert_eq!(request["mode"], "fast");
+
         let request = parallel_request("plain question");
         assert_eq!(
             request["advanced_settings"]["source_policy"],
             json!({"exclude_domains":["medium.com"]})
         );
+
+        // A wildcard used to be refused with HTTP 422.
+        let request = parallel_request("jobs site:careers.* after:2026-01-01");
+        assert_eq!(
+            request["advanced_settings"]["source_policy"],
+            json!({"exclude_domains":["medium.com"],"after_date":"2026-01-01"})
+        );
     }
 
     #[test]
-    fn parallel_results_are_labelled() {
-        let text = parallel_answer(
-            "no browser is connected",
-            &json!({"results":[{"url":"https://example.com","title":"Example","publish_date":"2026-01-01","excerpts":["One"]}]}),
-        )
+    fn a_long_question_is_the_objective_and_its_keywords_the_query() {
+        let question = "What is the best way to handle backpressure in tokio mpsc channels for a high volume logging pipeline?";
+        let request = parallel_request(question);
+        assert_eq!(request["objective"], question);
+        let keywords = request["search_queries"][0].as_str().unwrap();
+        assert_eq!(keywords, "best way handle backpressure tokio mpsc");
+        assert!(keywords.split_whitespace().count() <= 6);
+    }
+
+    #[test]
+    fn parallel_results_have_no_wrapper() {
+        let text = parallel_answer(&json!({"results":[
+            {"url":"https://example.com","title":"Example\n   page","publish_date":"2026-01-01","excerpts":["One"," Two "]},
+            {"url":"https://example.org","title":null,"excerpts":[]},
+        ]}))
         .unwrap();
-        assert!(text.starts_with("Source: Parallel Search"));
-        assert!(text.contains("[1] Example\nhttps://example.com\nPublished: 2026-01-01\n\nOne\n"));
-        assert!(parallel_answer("x", &json!({"results":[]})).is_err());
+        assert_eq!(
+            text,
+            "[1] Example page\nhttps://example.com · 2026-01-01\nOne\nTwo\n\n[2] \nhttps://example.org"
+        );
+        assert!(parallel_answer(&json!({"results":[]})).is_err());
     }
 }

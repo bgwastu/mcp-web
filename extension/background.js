@@ -1,7 +1,7 @@
 // Holds the connection to the MCP Web server and runs its searches and
 // Reddit reads in hidden frames.
 const PING = 20_000; // also keeps the service worker alive (Chrome 116+)
-const JOB_LIMIT = 19_000;
+const JOB_LIMIT = 85_000;
 
 let socket = null;
 let ping = null;

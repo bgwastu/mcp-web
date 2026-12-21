@@ -15,8 +15,9 @@
   }
   if (!key || new URLSearchParams(location.search).get("udm") !== "50") return;
 
-  // Shorter than the server's 20 s, so it hears why there is no answer.
-  const MAX_WAIT = 18000;
+  // A thorough answer can take a while. Shorter than the extension's own limit and the
+  // server's 90 s, so that the server hears why there is no answer.
+  const MAX_WAIT = 75000;
   const POLL = 500;
   // Without Google's "finished" sign, how long the text must stay unchanged.
   // Google can pause for a few seconds in the middle of an answer.
