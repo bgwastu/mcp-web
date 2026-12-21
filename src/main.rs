@@ -32,7 +32,7 @@ use rmcp::{
 // asking for it, and a search that keeps waiting needs to send one.
 #[allow(deprecated)]
 use rmcp::model::{LoggingLevel, LoggingMessageNotificationParam, SetLevelRequestParams};
-use search::{Answer, Nodes};
+use search::{Answer, Ask, Nodes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -64,34 +64,65 @@ struct App {
     db: SqlitePool,
     nodes: Nodes,
     parallel_key: String,
+    parallel_url: String,
     reader: Reader,
     results: Results,
     token: Vec<u8>,
 }
 impl App {
     /// The answer, and who gave it for the request history. Only answers from Google
-    /// are cached, so a browser that comes back is used at once.
-    async fn search(&self, query: &str) -> Result<(String, Value)> {
+    /// are cached, so a browser that comes back is used at once. Raw results skip Google.
+    async fn search(&self, query: &str, raw: bool, days: Option<u32>) -> Result<(String, Value)> {
         ensure!(
             !query.is_empty() && query.chars().count() <= 2000,
             "Use a query of 1–2000 characters"
         );
-        // Case and spacing do not change what Google answers.
-        let key = query
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        let google = self
-            .results
-            .get_or_load("answer", &[&key], SEARCH_TTL, self.nodes.search(query))
-            .await;
-        let (source, text, note) = match google {
-            Ok(Answer { text, node }) => ("google", text, json!({"via": "google", "node": node})),
-            Err(reason) => {
-                let reason = reason.to_string();
-                let text = search::parallel(&self.http, &self.parallel_key, query, &reason).await?;
-                ("parallel", text, json!({"via": "parallel", "why": reason}))
+        ensure!(
+            days.is_none_or(|d| (1..=3650).contains(&d)),
+            "Use max_age_days of 1–3650"
+        );
+        let parallel = |ask| {
+            search::parallel(
+                &self.http,
+                &self.parallel_url,
+                &self.parallel_key,
+                query,
+                ask,
+                days,
+            )
+        };
+        let (source, text, note) = if raw {
+            (
+                "parallel",
+                parallel(Ask::Results).await?,
+                json!({"via": "parallel"}),
+            )
+        } else {
+            // Case and spacing do not change what Google answers.
+            let key = query
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            let age = days.map(|d| d.to_string()).unwrap_or_default();
+            let google = self
+                .results
+                .get_or_load(
+                    "answer",
+                    &[&key, &age],
+                    SEARCH_TTL,
+                    self.nodes.search(query, days),
+                )
+                .await;
+            match google {
+                Ok(Answer { text, node }) => {
+                    ("google", text, json!({"via": "google", "node": node}))
+                }
+                Err(reason) => {
+                    let reason = reason.to_string();
+                    let text = parallel(Ask::Fallback(&reason)).await?;
+                    ("parallel", text, json!({"via": "parallel", "why": reason}))
+                }
             }
         };
         if let Err(e) = db::count_search(&self.db, source).await {
@@ -130,6 +161,11 @@ struct Mcp(Shared);
 #[serde(deny_unknown_fields)]
 struct Search {
     query: String,
+    // Plain comments, not docs: a doc comment would become schema text for the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_age_days: Option<u32>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -139,7 +175,7 @@ struct Fetch {
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Search the web. Returns an answer with numbered source links; fetch a link for detail.",
+        description = "Search the web. Returns an answer with numbered source links; fetch a link for detail. raw returns dated results instead, max_age_days limits their age.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn search(
@@ -148,7 +184,11 @@ impl Mcp {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let start = Instant::now();
-        let search = tokio::time::timeout(SEARCH_DEADLINE, self.0.search(args.query.trim()));
+        let search = tokio::time::timeout(
+            SEARCH_DEADLINE,
+            self.0
+                .search(args.query.trim(), args.raw == Some(true), args.max_age_days),
+        );
         let found = match beating(&context, search).await {
             Some(Ok(found)) => found,
             Some(Err(_)) => Err(anyhow!(
@@ -404,6 +444,7 @@ async fn main() -> Result<()> {
         db,
         nodes: Nodes::default(),
         parallel_key: env::var("PARALLEL_API_KEY").unwrap_or_default(),
+        parallel_url: search::PARALLEL_URL.to_owned(),
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()?,
@@ -466,4 +507,100 @@ async fn main() -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::post;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        env::temp_dir().join(format!("mcp-search-{}-{name}", std::process::id()))
+    }
+
+    /// An app with no browser, whose Parallel is `parallel_url` with `key`.
+    async fn app(name: &str, parallel_url: &str, key: &str) -> App {
+        let db = db::open(&dir(name)).await.unwrap();
+        App {
+            results: Results::new(db.clone()),
+            db,
+            nodes: Nodes::default(),
+            parallel_key: key.to_owned(),
+            parallel_url: parallel_url.to_owned(),
+            http: reqwest::Client::new(),
+            reader: Reader::new().unwrap(),
+            token: Vec::new(),
+        }
+    }
+
+    /// A Parallel that answers every search with one dated result, on a free port.
+    async fn parallel() -> String {
+        let router = Router::new().route(
+            "/v1/search",
+            post(|| async {
+                Json(
+                    json!({"results": [{"url": "https://example.com/a", "title": "A",
+                    "publish_date": "2026-12-20", "excerpts": ["One"]}]}),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        format!("http://{address}/v1/search")
+    }
+
+    async fn done(app: App, name: &str) {
+        app.db.close().await;
+        std::fs::remove_dir_all(dir(name)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_results_skip_google() {
+        let app = app("raw", &parallel().await, "key").await;
+        let (text, note) = app.search("rust news", true, Some(2)).await.unwrap();
+        assert_eq!(text, "[1] A\nhttps://example.com/a · 2026-12-20\nOne");
+        assert_eq!(note, json!({"via": "parallel"}));
+        let usage = db::usage(&app.db, true).await.unwrap();
+        assert_eq!(usage["searches"], json!({"google": 0, "parallel": 1}));
+        done(app, "raw").await;
+    }
+
+    #[tokio::test]
+    async fn raw_results_need_a_key_and_a_browser_is_not_one() {
+        let app = app("nokey", "http://127.0.0.1:9/v1/search", "").await;
+        let error = app.search("rust news", true, None).await.unwrap_err();
+        assert_eq!(error.to_string(), "Raw results need PARALLEL_API_KEY");
+        // Without raw, a search that no browser can answer says why before it says what it lacks.
+        let error = app.search("rust news", false, None).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Search is unavailable: no browser is connected, and PARALLEL_API_KEY is not set"
+        );
+        done(app, "nokey").await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_come_from_google_falls_back_to_the_same_age() {
+        let app = app("fallback", &parallel().await, "key").await;
+        let (text, note) = app.search("rust news", false, Some(3)).await.unwrap();
+        assert!(text.starts_with("[1] A\n"), "{text}");
+        assert_eq!(
+            note,
+            json!({"via": "parallel", "why": "no browser is connected"})
+        );
+        done(app, "fallback").await;
+    }
+
+    #[tokio::test]
+    async fn the_age_limit_must_make_sense() {
+        let app = app("age", "http://127.0.0.1:9/v1/search", "key").await;
+        for days in [0, 3651] {
+            let error = app.search("rust news", true, Some(days)).await.unwrap_err();
+            assert_eq!(error.to_string(), "Use max_age_days of 1–3650");
+        }
+        let error = app.search("", true, None).await.unwrap_err();
+        assert_eq!(error.to_string(), "Use a query of 1–2000 characters");
+        done(app, "age").await;
+    }
 }

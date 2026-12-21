@@ -9,18 +9,21 @@ A small Rust MCP server for web search and reading public pages. Search is answe
 ## Tools
 
 - `search` takes a question. When a browser is connected it returns the Google AI Mode answer with numbered source links. Otherwise it returns page excerpts from Parallel. The result says nothing about which answered; the request history in the dashboard does.
+  - `raw` skips Google and returns Parallel's results as they are: ten, each with its title, link, publish date when it has one, and the start of what the page says. It needs `PARALLEL_API_KEY`.
+  - `max_age_days` limits the age of the sources. Parallel gets it as a date. Google is asked in words, and said so when nothing recent had been published.
 - `fetch` takes a public URL and returns Markdown for web pages and supported documents (PDF, DOCX, XLSX, XLS, PPTX and IPYNB).
 
 Google answers are cached for six hours and pages for 30 minutes, in SQLite, so they survive restarts. Parallel results and failures are not cached.
 
 ## Browsers
 
-Any number of browsers can connect to the server with the extension in [`extension/`](extension). A browser is asked one question at a time, a few seconds after the last, in a hidden frame: no tab or window opens. Each question ends with a request to research thoroughly and to be objective, not agreeable (`ANSWER_STYLE` in `src/search.rs`), which is why an answer can take a while.
+Any number of browsers can connect to the server with the extension in [`extension/`](extension). A browser is asked one question at a time, a few seconds after the last, in a hidden frame: no tab or window opens. Each question ends with a request to research thoroughly, to be objective, not agreeable, and to link the primary source of each claim and date what it reports (`RESEARCH` in `src/search.rs`), which is why an answer can take a while.
 
 A search waits for a browser that is busy or resting, up to 4 minutes, rather than fall back at once. While it waits, the server sends a notification every 20 seconds, which keeps a proxy such as Cloudflare from cutting the reply after 100 seconds of silence. Set your MCP client's tool timeout to 6 minutes or more: that is the longest a search takes before Parallel answers. A client that gives up sooner also cancels the browser's work.
 
 Parallel answers instead when:
 
+- the search asks for `raw` results,
 - no browser is connected,
 - every browser rests for longer than the search can wait (a usage limit rests one for 6 hours),
 - a browser does not confirm a question within 3 seconds (a sleeping laptop),
