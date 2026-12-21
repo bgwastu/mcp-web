@@ -1,5 +1,7 @@
-// Holds the connection to the MCP Web server and runs its searches and
-// Reddit reads in hidden frames.
+// Holds the connection to the MCP Web server and runs its searches in hidden frames and its
+// Reddit reads in a tab (see reddit-live.js), or in a hidden frame for a server that is older.
+importScripts("reddit-live.js");
+
 const PING = 20_000; // also keeps the service worker alive (Chrome 116+)
 const JOB_LIMIT = 85_000;
 
@@ -30,7 +32,7 @@ async function connect() {
   url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
   const current = (socket = new WebSocket(url));
   current.onopen = () => {
-    send({ type: "hello", token, id, name, version: chrome.runtime.getManifest().version });
+    send({ type: "hello", token, id, name, version: chrome.runtime.getManifest().version, caps: ["reddit-live"] });
     clearInterval(ping);
     ping = setInterval(() => send({ type: "ping" }), PING);
   };
@@ -50,6 +52,18 @@ async function connect() {
         const path = message.comment ? `${message.post}/_/${message.comment}` : message.post;
         open(message.job, `https://www.reddit.com/comments/${path}/`);
       }
+    } else if (message.type === "reddit_live") {
+      send({ type: "ack", job: message.job });
+      jobs.set(message.job, setTimeout(() => finish(message.job, { error: "no_answer" }), JOB_LIMIT));
+      Promise.resolve()
+        .then(() => liveRead(message))
+        .then(({ ok, error, quota }) => {
+          const text = error ? "" : JSON.stringify(ok);
+          // The server takes a message of 1 MB.
+          if (new TextEncoder().encode(text).length > 900_000) finish(message.job, { error: "reddit_failed:the answer was too large", quota });
+          else finish(message.job, error ? { error, quota } : { markdown: text, quota });
+        })
+        .catch((error) => finish(message.job, { error: `reddit_failed:${String(error.message).slice(0, 100)}` }));
     } else if (message.type === "cancel") {
       close(message.job);
     }
@@ -147,9 +161,9 @@ function close(job) {
   chrome.runtime.sendMessage({ target: "offscreen", type: "CLOSE_FRAME", key: String(job) }).catch(() => {});
 }
 
-function finish(job, { markdown = "", citations = [], error = null }) {
+function finish(job, { markdown = "", citations = [], error = null, quota = null }) {
   if (!jobs.has(job)) return;
-  send({ type: "result", job, markdown, citations, error });
+  send({ type: "result", job, markdown, citations, error, quota });
   close(job);
 }
 
@@ -236,6 +250,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.alarms.onAlarm.addListener(() => {
+  liveTabIdle();
   connect();
 });
 chrome.alarms.get("wake").then((alarm) => alarm || chrome.alarms.create("wake", { periodInMinutes: 0.5 }));
