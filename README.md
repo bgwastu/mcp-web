@@ -11,7 +11,7 @@ A small Rust MCP server for web search and reading public pages. Search is answe
 - `search` takes a question. When a browser is connected it returns the Google AI Mode answer with numbered source links. Otherwise it returns page excerpts from Parallel. The result says nothing about which answered; the request history in the dashboard does.
   - `raw` skips Google and returns Parallel's results as they are: ten, each with its title, link, publish date when it has one, and the start of what the page says. It needs `PARALLEL_API_KEY`.
   - `max_age_days` limits the age of the sources. Parallel gets it as a date. Google is asked in words, and said so when nothing recent had been published.
-- `fetch` takes a public URL and returns Markdown for web pages and supported documents (PDF, DOCX, XLSX, XLS, PPTX and IPYNB). Links in a page come out as absolute URLs.
+- `fetch` takes a public URL and returns Markdown for web pages and supported documents (PDF, DOCX, XLSX, XLS, PPTX and IPYNB). Links in a page come out as absolute URLs, and an RSS, Atom or JSON feed comes out as one dated, linked line per entry with the start of its text.
   - `max_chars` and `offset` read a long page in parts. Asked for neither, `fetch` returns the whole page: how much of it to keep is for the client to decide. A part that is not the end says where to go on.
 
 Google answers are cached for six hours and pages for 30 minutes, in SQLite, so they survive restarts. Parallel results and failures are not cached.

@@ -1,5 +1,6 @@
 mod cache;
 mod db;
+mod feed;
 mod reader;
 mod search;
 mod sources;

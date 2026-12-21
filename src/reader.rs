@@ -319,7 +319,8 @@ impl Reader {
             }
             let raw = String::from_utf8_lossy(&body).into_owned();
             if !mime.contains("html") {
-                return Ok((raw, true));
+                // A feed is read as a list, anything else as the text it is.
+                return Ok((crate::feed::read(&body).unwrap_or(raw), true));
             }
             return Ok((markdown(raw, &url).await?, false));
         }
