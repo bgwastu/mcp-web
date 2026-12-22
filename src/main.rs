@@ -35,7 +35,7 @@ use rmcp::{
 // asking for it, and a search that keeps waiting needs to send one.
 #[allow(deprecated)]
 use rmcp::model::{LoggingLevel, LoggingMessageNotificationParam, SetLevelRequestParams};
-use search::{Answer, Ask, Nodes};
+use search::{Answer, Nodes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -60,8 +60,8 @@ const FETCH_WORK: Duration = Duration::from_secs(52);
 const REDDIT_DEADLINE: Duration = Duration::from_secs(search::LONGEST.as_secs() + 2 * 60);
 // Leaves a browser enough of the minute to read a Reddit thread instead.
 const ARCHIVE_WAIT: Duration = Duration::from_secs(26);
-// A search waits for Google AI Mode for minutes, and may then fall back to Parallel.
-const SEARCH_DEADLINE: Duration = Duration::from_secs(search::LONGEST.as_secs() + 30);
+// A search waits for Google AI Mode for minutes, and may then fall back to Parallel's research.
+const SEARCH_DEADLINE: Duration = Duration::from_secs(search::LONGEST.as_secs() + 2 * 60);
 // The proxy in front cuts a reply that sends nothing for 100 seconds, so a search that is
 // still waiting sends a notification now and then. The first one makes the reply a stream.
 const FIRST_BEAT: Duration = Duration::from_secs(20);
@@ -78,60 +78,36 @@ struct App {
     token: Vec<u8>,
 }
 impl App {
-    /// The answer, and who gave it for the request history. Only answers from Google
-    /// are cached, so a browser that comes back is used at once. Raw results skip Google.
-    async fn search(&self, query: &str, raw: bool, days: Option<u32>) -> Result<(String, Value)> {
+    /// The answer. Only answers from Google are cached, so a browser that comes back is
+    /// used at once.
+    async fn search(&self, query: &str) -> Result<String> {
         ensure!(
             !query.is_empty() && query.chars().count() <= 2000,
             "Use a query of 1–2000 characters"
         );
-        ensure!(
-            days.is_none_or(|d| (1..=3650).contains(&d)),
-            "Use max_age_days of 1–3650"
-        );
-        let parallel = |ask| {
-            search::parallel(
-                &self.http,
-                &self.parallel_url,
-                &self.parallel_key,
-                query,
-                ask,
-                days,
-            )
-        };
-        let (source, text, note) = if raw {
-            (
-                "parallel",
-                parallel(Ask::Results).await?,
-                json!({"via": "parallel"}),
-            )
-        } else {
-            // Preserve literal text and operators such as uppercase OR.
-            let age = days.map(|d| d.to_string()).unwrap_or_default();
-            let google = self
-                .results
-                .get_or_load(
-                    "answer-v2",
-                    &[query, &age],
-                    SEARCH_TTL,
-                    self.nodes.search(query, days),
+        // Preserve literal text and operators such as uppercase OR.
+        let google = self
+            .results
+            .get_or_load("answer-v2", &[query], SEARCH_TTL, self.nodes.search(query))
+            .await;
+        let (source, text) = match google {
+            Ok(Answer { text, .. }) => ("google", text),
+            Err(reason) => {
+                let text = search::parallel(
+                    &self.http,
+                    &self.parallel_url,
+                    &self.parallel_key,
+                    query,
+                    &reason.to_string(),
                 )
-                .await;
-            match google {
-                Ok(Answer { text, node }) => {
-                    ("google", text, json!({"via": "google", "node": node}))
-                }
-                Err(reason) => {
-                    let reason = reason.to_string();
-                    let text = parallel(Ask::Fallback(&reason)).await?;
-                    ("parallel", text, json!({"via": "parallel", "why": reason}))
-                }
+                .await?;
+                ("parallel", text)
             }
         };
         if let Err(e) = db::count_search(&self.db, source).await {
             eprintln!("search count: {e}");
         }
-        Ok((text, note))
+        Ok(text)
     }
 }
 impl App {
@@ -222,15 +198,10 @@ fn settle(read: Result<String>, refused: Option<Refused>) -> Result<String> {
 type Shared = Arc<App>;
 #[derive(Clone)]
 struct Mcp(Shared);
+// An agent that still sends `raw` or `max_age_days` gets its answer.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 struct Search {
     query: String,
-    // Plain comments, not docs: a doc comment would become schema text for the agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    raw: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    max_age_days: Option<u32>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -244,7 +215,7 @@ struct Fetch {
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Search the web. Returns an answer with numbered source links; fetch a link for detail. raw returns dated results instead, max_age_days limits their age.",
+        description = "Search the web. Returns an answer with numbered source links; fetch a link for detail.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn search(
@@ -253,11 +224,7 @@ impl Mcp {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let start = Instant::now();
-        let search = tokio::time::timeout(
-            SEARCH_DEADLINE,
-            self.0
-                .search(args.query.trim(), args.raw == Some(true), args.max_age_days),
-        );
+        let search = tokio::time::timeout(SEARCH_DEADLINE, self.0.search(args.query.trim()));
         let found = match beating(&context, search).await {
             Some(Ok(found)) => found,
             Some(Err(_)) => Err(anyhow!(
@@ -266,15 +233,8 @@ impl Mcp {
             )),
             None => Err(anyhow!("Search was cancelled")),
         };
-        // Who answered goes to the request history, not to the agent.
-        let mut parameters = json!(args);
-        let response = found.map(|(text, note)| {
-            if let (Some(parameters), Some(note)) = (parameters.as_object_mut(), note.as_object()) {
-                parameters.extend(note.clone());
-            }
-            CallToolResult::success(vec![ContentBlock::text(text)])
-        });
-        self.finish("search", parameters, start, response).await
+        let response = found.map(|text| CallToolResult::success(vec![ContentBlock::text(text)]));
+        self.finish("search", json!(args), start, response).await
     }
     #[tool(
         description = "Read a public URL as Markdown, including Reddit threads with comments, PDFs and Office files. Cannot log in, so do not use it for pages that need authentication.",
@@ -632,21 +592,20 @@ mod tests {
         }
     }
 
-    /// A Parallel that answers every search with one dated result, on a free port.
+    /// A Parallel that answers every question with one cited answer, on a free port.
     async fn parallel() -> String {
         let router = Router::new().route(
-            "/v1/search",
+            "/v1/responses",
             post(|| async {
-                Json(
-                    json!({"results": [{"url": "https://example.com/a", "title": "A",
-                    "publish_date": "2026-12-20", "excerpts": ["One"]}]}),
-                )
+                Json(json!({"output": [{"type": "message", "content": [{
+                    "type": "output_text", "text": "One",
+                    "annotations": [{"type": "url_citation", "url": "https://example.com/a"}]}]}]}))
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        format!("http://{address}/v1/search")
+        format!("http://{address}/v1/responses")
     }
 
     #[test]
@@ -704,12 +663,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_answers_preserve_operators_spacing_and_age() {
+    async fn cached_answers_preserve_operators_and_spacing() {
         let app = app("literal", "", "").await;
         let query = r#"a OR "two  words""#;
         let _: Answer = app
             .results
-            .get_or_load("answer-v2", &[query, "2"], SEARCH_TTL, async {
+            .get_or_load("answer-v2", &[query], SEARCH_TTL, async {
                 Ok(Answer {
                     text: "cached".into(),
                     node: "browser".into(),
@@ -717,63 +676,35 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(app.search(query, false, Some(2)).await.unwrap().0, "cached");
-        for (other, days) in [
-            (r#"a or "two  words""#, 2),
-            (r#"a OR "two words""#, 2),
-            (query, 3),
-        ] {
-            assert!(app.search(other, false, Some(days)).await.is_err());
+        assert_eq!(app.search(query).await.unwrap(), "cached");
+        for other in [r#"a or "two  words""#, r#"a OR "two words""#] {
+            assert!(app.search(other).await.is_err());
         }
         done(app, "literal").await;
     }
 
     #[tokio::test]
-    async fn raw_results_skip_google() {
-        let app = app("raw", &parallel().await, "key").await;
-        let (text, note) = app.search("rust news", true, Some(2)).await.unwrap();
-        assert_eq!(text, "[1] A\nhttps://example.com/a · 2026-12-20\nOne");
-        assert_eq!(note, json!({"via": "parallel"}));
+    async fn a_search_no_browser_can_answer_goes_to_parallel() {
+        let app = app("fallback", &parallel().await, "key").await;
+        assert_eq!(
+            app.search("rust news").await.unwrap(),
+            "One\n\n[1] https://example.com/a"
+        );
         let usage = db::usage(&app.db, true).await.unwrap();
         assert_eq!(usage["searches"], json!({"google": 0, "parallel": 1}));
-        done(app, "raw").await;
-    }
-
-    #[tokio::test]
-    async fn raw_results_need_a_key_and_a_browser_is_not_one() {
-        let app = app("nokey", "http://127.0.0.1:9/v1/search", "").await;
-        let error = app.search("rust news", true, None).await.unwrap_err();
-        assert_eq!(error.to_string(), "Raw results need PARALLEL_API_KEY");
-        // Without raw, a search that no browser can answer says why before it says what it lacks.
-        let error = app.search("rust news", false, None).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Search is unavailable: no browser is connected, and PARALLEL_API_KEY is not set"
-        );
-        done(app, "nokey").await;
-    }
-
-    #[tokio::test]
-    async fn an_answer_that_cannot_come_from_google_falls_back_to_the_same_age() {
-        let app = app("fallback", &parallel().await, "key").await;
-        let (text, note) = app.search("rust news", false, Some(3)).await.unwrap();
-        assert!(text.starts_with("[1] A\n"), "{text}");
-        assert_eq!(
-            note,
-            json!({"via": "parallel", "why": "no browser is connected"})
-        );
         done(app, "fallback").await;
     }
 
     #[tokio::test]
-    async fn the_age_limit_must_make_sense() {
-        let app = app("age", "http://127.0.0.1:9/v1/search", "key").await;
-        for days in [0, 3651] {
-            let error = app.search("rust news", true, Some(days)).await.unwrap_err();
-            assert_eq!(error.to_string(), "Use max_age_days of 1–3650");
-        }
-        let error = app.search("", true, None).await.unwrap_err();
+    async fn without_a_key_or_a_browser_the_reason_is_told() {
+        let app = app("nokey", "http://127.0.0.1:9/v1/responses", "").await;
+        let error = app.search("rust news").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Search is unavailable: no browser is connected, and PARALLEL_API_KEY is not set"
+        );
+        let error = app.search("").await.unwrap_err();
         assert_eq!(error.to_string(), "Use a query of 1–2000 characters");
-        done(app, "age").await;
+        done(app, "nokey").await;
     }
 }

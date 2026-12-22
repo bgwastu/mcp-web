@@ -1,10 +1,9 @@
 //! Web search. The browser extension on a connected machine (a "node") answers from
 //! Google AI Mode, and a search waits for a node that is busy or resting before it gives
-//! up on it. Parallel Search answers only when no node can in time.
+//! up on it. Parallel's research answers only when no node can in time.
 
 use crate::{
     db,
-    reader::without_anchors,
     reddit::{self, Refused},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -34,14 +33,14 @@ use url::Url;
 const RESEARCH: &str = "Research thoroughly: use many independent sources, primary documentation and firsthand reports. Be objective and critical, not agreeable: correct wrong assumptions, flag promotional bias, show where sources disagree, and say how sure you are. Link the primary source of each claim (the announcement, advisory, filing or repository), not only coverage of it, and date what you report.";
 const TERSE: &str = "No filler, no follow-up questions.";
 
-/// The words added to a question for Google. Asked to use only recent sources, it did, and
-/// said so when nothing recent had been published.
-fn answer_style(days: Option<u32>) -> String {
-    let recent = days.map_or_else(String::new, |n| {
-        let unit = if n == 1 { "day" } else { "days" };
-        format!(" Use only sources published in the last {n} {unit}.")
-    });
-    format!(" ({RESEARCH}{recent} {TERSE})")
+/// The words added to a question for Google, as one parenthesis.
+fn answer_style() -> String {
+    format!(" ({})", instructions())
+}
+
+/// The same words, as Parallel's instructions.
+fn instructions() -> String {
+    format!("{RESEARCH} {TERSE}")
 }
 // A sleeping laptop keeps its socket open for a while, so a node must say it took the job.
 const ACK: Duration = Duration::from_secs(3);
@@ -74,7 +73,9 @@ const QUOTA_REST: Duration = Duration::from_secs(6 * 3600);
 /// Reddit lets a session read 100 threads in 10 minutes. The last few are left for the person.
 const RESERVE: f64 = 5.0;
 
-pub const PARALLEL_URL: &str = "https://api.parallel.ai/v1/search";
+pub const PARALLEL_URL: &str = "https://api.parallel.ai/v1/responses";
+/// Parallel's research at its lowest effort takes about 15 seconds.
+const PARALLEL_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Serialize, Deserialize)]
 pub struct Answer {
@@ -556,8 +557,8 @@ impl Nodes {
         })
     }
 
-    /// Google AI Mode's answer, from sources no older than `days` days if that is given.
-    pub async fn search(&self, query: &str, days: Option<u32>) -> Result<Answer> {
+    /// Google AI Mode's answer.
+    pub async fn search(&self, query: &str) -> Result<Answer> {
         let shaped = shape(query);
         let asked = shaped.for_google();
         let command = json!({
@@ -565,7 +566,7 @@ impl Nodes {
             "query": format!(
                 "{}{}",
                 if asked.is_empty() { query } else { &asked },
-                answer_style(days)
+                answer_style()
             ),
         });
         let (node, markdown, citations) = self.run(command, &GOOGLE).await?;
@@ -895,8 +896,6 @@ struct Shaped {
     words: String,
     include: Vec<String>,
     exclude: Vec<String>,
-    /// From `after:`, as a date, for the search that takes it as a setting.
-    after: Option<String>,
 }
 
 /// The words of a query, kept whole inside quotes.
@@ -944,13 +943,6 @@ fn domain(value: &str) -> Option<String> {
     valid.then(|| host.to_owned())
 }
 
-fn date(value: &str) -> Option<String> {
-    let value = value.trim_matches('"');
-    let full = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok();
-    let year = || chrono::NaiveDate::parse_from_str(&format!("{value}-01-01"), "%Y-%m-%d").ok();
-    full.or_else(year).map(|d| d.to_string())
-}
-
 /// Drops the parentheses that no longer have a partner, outside quotes.
 fn balanced(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
@@ -995,7 +987,6 @@ fn shape(query: &str) -> Shaped {
                 }
             }
         }
-        shaped.after = shaped.after.or(inner.after);
     }
     shaped
 }
@@ -1032,7 +1023,6 @@ fn shape_once(query: &str) -> Shaped {
             }
             (_, true) | ("cache" | "link", _) => {}
             ("after", false) => {
-                shaped.after = date(value);
                 words.push(format!("{lead}after {plain}{trail}"));
             }
             ("before", false) => words.push(format!("{lead}before {plain}{trail}")),
@@ -1096,155 +1086,91 @@ fn on_any(url: &str, sites: &[String]) -> bool {
     })
 }
 
-/// Words that add nothing to a keyword query.
-const FILLER: [&str; 24] = [
-    "a", "an", "and", "are", "can", "do", "does", "for", "how", "i", "in", "is", "of", "on", "or",
-    "should", "the", "to", "what", "when", "which", "who", "why", "with",
-];
-
-/// Parallel wants keywords of 3 to 6 words and the question in full as the objective,
-/// and warns against sending one text as both.
-fn parallel_request(query: &str, results: bool, after: Option<&str>) -> Value {
+/// Parallel's research agent asked at its lowest effort, with the sites as filters. It gets
+/// the same instructions as Google, and fetches a page again when its copy is ten minutes old.
+fn parallel_request(query: &str) -> Value {
     let shaped = shape(query);
-    let words = if !shaped.words.is_empty() {
+    let question = if !shaped.words.is_empty() {
         shaped.words.clone()
     } else if !shaped.include.is_empty() {
         shaped.include.join(" ")
     } else {
         query.trim().to_owned()
     };
-    let all: Vec<&str> = words.split_whitespace().collect();
-    let keywords: Vec<&str> = if all.len() > 6 {
-        let main: Vec<&str> = all
-            .iter()
-            .copied()
-            .filter(|w| !FILLER.contains(&w.to_ascii_lowercase().as_str()))
-            .collect();
-        if main.len() >= 3 { main } else { all.clone() }
-    } else {
-        all.clone()
-    };
-    let keywords: String = keywords
-        .iter()
-        .take(6)
-        .copied()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(200)
-        .collect();
-    let mut policy = json!({});
+    let mut filters = json!({});
     if !shaped.include.is_empty() {
-        policy["include_domains"] = json!(shaped.include);
+        filters["allowed_domains"] = json!(shaped.include);
     }
-    let mut exclude = shaped.exclude.clone();
+    let mut blocked = shaped.exclude.clone();
     if !shaped.include.iter().any(|s| s == "medium.com") {
-        exclude.push("medium.com".to_owned());
+        blocked.push("medium.com".to_owned());
     }
-    policy["exclude_domains"] = json!(exclude);
-    // Of the date a query names and the one a limit on age gives, the later is the stricter.
-    if let Some(after) = [shaped.after.as_deref(), after].into_iter().flatten().max() {
-        policy["after_date"] = json!(after);
-    }
-    // As the stand-in for an answer it is fast, for a fifth of the price. As the search
-    // itself its results are the answer, so it takes the better retrieval and more of them.
-    let (mode, count, characters) = if results {
-        ("advanced", 10, 5_000)
-    } else {
-        ("fast", 6, 6_000)
-    };
-    let mut request = json!({
-        "search_queries": [keywords],
-        "mode": mode,
-        "max_chars_total": characters,
-        "advanced_settings": {"max_results": count, "source_policy": policy},
-    });
-    if words.split_whitespace().count() > keywords.split_whitespace().count() {
-        request["objective"] = json!(words.chars().take(5_000).collect::<String>());
-    }
-    request
+    filters["blocked_domains"] = json!(blocked);
+    json!({
+        "model": "parallel",
+        "input": question,
+        "instructions": instructions(),
+        "reasoning": {"effort": "low"},
+        "tools": [{"type": "web_search", "filters": filters}],
+        "fetch_policy": {"max_age_seconds": 600},
+    })
 }
 
-/// Each result as its title, its link and what the page says, with nothing around them.
-fn parallel_answer(response: &Value) -> Result<String> {
-    let results = response["results"]
-        .as_array()
-        .context("Parallel returned no result list")?;
-    ensure!(!results.is_empty(), "Parallel found no results");
-    let mut blocks = Vec::new();
-    for (i, result) in results.iter().enumerate() {
-        let url = result["url"].as_str().unwrap_or_default();
-        // Titles can arrive with line breaks and indentation from the page.
-        let title = result["title"].as_str().unwrap_or_default();
-        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut block = format!("[{}] {title}\n{url}", i + 1);
-        if let Some(date) = result["publish_date"].as_str() {
-            block.push_str(&format!(" · {date}"));
+/// The answer, then the links it cites as a numbered list, like Google's.
+fn parallel_answer(query: &str, response: &Value) -> Result<String> {
+    let mut text = String::new();
+    let mut cited: Vec<String> = Vec::new();
+    for item in response["output"].as_array().into_iter().flatten() {
+        if item["type"] != "message" {
+            continue;
         }
-        for excerpt in result["excerpts"].as_array().into_iter().flatten() {
-            if let Some(excerpt) = excerpt.as_str() {
-                block.push_str(&format!("\n{}", without_anchors(excerpt.trim())));
+        for part in item["content"].as_array().into_iter().flatten() {
+            text.push_str(part["text"].as_str().unwrap_or_default());
+            for note in part["annotations"].as_array().into_iter().flatten() {
+                if let Some(url) = note["url"].as_str()
+                    && !cited.iter().any(|seen| seen == url)
+                {
+                    cited.push(url.to_owned());
+                }
             }
         }
-        blocks.push(block);
     }
-    Ok(blocks.join("\n\n"))
+    let text = text.trim();
+    ensure!(!text.is_empty(), "Parallel gave no answer");
+    let mut answer = text.to_owned();
+    for (i, url) in shape(query).sources(&cited).iter().enumerate() {
+        answer.push_str(if i == 0 { "\n\n" } else { "\n" });
+        answer.push_str(&format!("[{}] {url}", i + 1));
+    }
+    Ok(answer)
 }
 
-/// What Parallel is asked for.
-pub enum Ask<'a> {
-    /// A stand-in for Google's answer, with the reason Google gave none.
-    Fallback(&'a str),
-    /// Dated results, as the answer itself.
-    Results,
-}
-
-/// The day `days` days before `today`: a source must be published on or after it.
-fn cutoff(days: u32, today: chrono::NaiveDate) -> String {
-    today
-        .checked_sub_days(chrono::Days::new(u64::from(days)))
-        .unwrap_or(today)
-        .to_string()
-}
-
+/// What Parallel makes of a question when Google could not answer, and why it could not.
 pub async fn parallel(
     http: &reqwest::Client,
     url: &str,
     key: &str,
     query: &str,
-    ask: Ask<'_>,
-    days: Option<u32>,
+    reason: &str,
 ) -> Result<String> {
     ensure!(
         !key.is_empty(),
-        "{}",
-        match ask {
-            Ask::Fallback(reason) =>
-                format!("Search is unavailable: {reason}, and PARALLEL_API_KEY is not set"),
-            Ask::Results => "Raw results need PARALLEL_API_KEY".to_owned(),
-        }
+        "Search is unavailable: {reason}, and PARALLEL_API_KEY is not set"
     );
-    let after = days.map(|n| cutoff(n, chrono::Utc::now().date_naive()));
-    let request = parallel_request(query, matches!(ask, Ask::Results), after.as_deref());
     let response = http
         .post(url)
-        .header("x-api-key", key)
-        .timeout(Duration::from_secs(25))
-        .json(&request)
+        .bearer_auth(key)
+        .timeout(PARALLEL_TIMEOUT)
+        .json(&parallel_request(query))
         .send()
         .await
-        .context("Parallel Search is unreachable")?;
+        .context("Parallel is unreachable")?;
     let status = response.status();
     ensure!(
         status.is_success(),
-        "{}",
-        match ask {
-            Ask::Fallback(reason) =>
-                format!("Search failed: {reason}; Parallel returned HTTP {status}"),
-            Ask::Results => format!("Parallel returned HTTP {status}"),
-        }
+        "Search failed: {reason}; Parallel returned HTTP {status}"
     );
-    parallel_answer(&crate::reader::json_body(response).await?)
+    parallel_answer(query, &crate::reader::json_body(response).await?)
 }
 
 #[cfg(test)]
@@ -1301,7 +1227,7 @@ mod tests {
                 || message["query"]
                     .as_str()
                     .unwrap()
-                    .ends_with(&answer_style(None))
+                    .ends_with(&answer_style())
         );
         message["job"].as_u64().unwrap()
     }
@@ -1337,7 +1263,7 @@ mod tests {
     async fn a_node_answers() {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             let id = job(&mut laptop).await;
             nodes.deliver("laptop", FromNode::Ack { job: id });
             nodes.deliver("laptop", result(id, "Hello", None));
@@ -1375,12 +1301,12 @@ mod tests {
     async fn a_site_asked_for_must_be_cited() {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
-        let (answer, ()) = tokio::join!(nodes.search("rust async site:example.com", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("rust async site:example.com"), async {
             let message = command(&mut laptop).await;
             // Google gets the site as a word, not as an operator.
             assert_eq!(
                 message["query"],
-                format!("example.com rust async{}", answer_style(None))
+                format!("example.com rust async{}", answer_style())
             );
             let id = message["job"].as_u64().unwrap();
             nodes.deliver("laptop", FromNode::Ack { job: id });
@@ -1388,7 +1314,7 @@ mod tests {
         });
         assert!(answer.unwrap().text.ends_with("[1] https://example.com/a"));
 
-        let (answer, ()) = tokio::join!(nodes.search("rust async site:docs.rs", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("rust async site:docs.rs"), async {
             let id = job(&mut laptop).await;
             nodes.deliver("laptop", FromNode::Ack { job: id });
             nodes.deliver("laptop", result(id, "Hello", None));
@@ -1604,12 +1530,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn no_node_or_a_silent_node_fails_quickly() {
         let nodes = Nodes::default();
-        let error = nodes.search("q", None).await.err().unwrap();
+        let error = nodes.search("q").await.err().unwrap();
         assert_eq!(error.to_string(), "no browser is connected");
 
         let mut asleep = join(&nodes, "laptop");
         let start = Instant::now();
-        let error = nodes.search("q", None).await.err().unwrap();
+        let error = nodes.search("q").await.err().unwrap();
         assert_eq!(format!("{error:#}"), "laptop: did not respond");
         assert_eq!(start.elapsed(), ACK);
         job(&mut asleep).await;
@@ -1622,7 +1548,7 @@ mod tests {
         let nodes = Nodes::default();
         let mut old = join(&nodes, "desktop");
         let mut new = join(&nodes, "laptop");
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             let id = job(&mut new).await;
             nodes.deliver("laptop", result(id, "", Some("captcha")));
             let id = job(&mut old).await;
@@ -1669,7 +1595,7 @@ mod tests {
     async fn a_browser_that_drops_and_comes_back_is_waited_for() {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             let id = job(&mut laptop).await;
             nodes.deliver("laptop", FromNode::Ack { job: id });
             // The connection ends in the middle of the question, and returns a few seconds later.
@@ -1687,7 +1613,7 @@ mod tests {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
         let start = Instant::now();
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             let id = job(&mut laptop).await;
             nodes.deliver("laptop", FromNode::Ack { job: id });
             let connection = nodes.state().online["laptop"].connection;
@@ -1705,7 +1631,7 @@ mod tests {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
         let start = Instant::now();
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             reply(&nodes, &mut laptop, Err("captcha")).await;
             settle().await;
             assert_eq!(nodes.status("laptop")["resting_seconds"], 60);
@@ -1724,7 +1650,7 @@ mod tests {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
         let start = Instant::now();
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             reply(&nodes, &mut laptop, Err("captcha")).await;
             settle().await;
             assert_eq!(nodes.status("laptop")["resting_seconds"], 60);
@@ -1739,7 +1665,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(PATIENCE_SECS));
 
         // An answer starts the count over.
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             reply(&nodes, &mut laptop, Err("captcha")).await;
             settle().await;
             assert_eq!(nodes.status("laptop")["resting_seconds"], 60);
@@ -1753,7 +1679,7 @@ mod tests {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
         let start = Instant::now();
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             reply(&nodes, &mut laptop, Err("captcha")).await;
             tokio::time::sleep(Duration::from_secs(15)).await;
             nodes.deliver("laptop", FromNode::Solved);
@@ -1768,7 +1694,7 @@ mod tests {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
         let start = Instant::now();
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             let id = job(&mut laptop).await;
             nodes.deliver("laptop", FromNode::Ack { job: id });
             nodes.deliver("laptop", result(id, "", Some("quota")));
@@ -1784,7 +1710,7 @@ mod tests {
         nodes.deliver("laptop", FromNode::Solved);
         assert_eq!(nodes.status("laptop")["resting_seconds"], 6 * 3600);
         // And a new search does not even ask.
-        let error = nodes.search("q", None).await.err().unwrap();
+        let error = nodes.search("q").await.err().unwrap();
         assert_eq!(error.to_string(), "every connected browser is resting");
     }
 
@@ -1793,7 +1719,7 @@ mod tests {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
         let start = Instant::now();
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             reply(&nodes, &mut laptop, Err("no_answer")).await;
             settle().await;
             // Not a rest: only a pause between questions.
@@ -1803,7 +1729,7 @@ mod tests {
         assert!(answer.is_ok());
         assert!(start.elapsed() >= GAP && start.elapsed() < CAPTCHA_REST);
 
-        let (answer, ()) = tokio::join!(nodes.search("another", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("another"), async {
             for _ in 0..TRIES {
                 reply(&nodes, &mut laptop, Err("no_answer")).await;
             }
@@ -1824,7 +1750,7 @@ mod tests {
 
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
-        let (answer, ()) = tokio::join!(nodes.search("q", None), async {
+        let (answer, ()) = tokio::join!(nodes.search("q"), async {
             reply(&nodes, &mut laptop, Ok(list)).await;
             reply(&nodes, &mut laptop, Ok("Written this time")).await;
         });
@@ -1835,26 +1761,22 @@ mod tests {
     async fn a_node_is_asked_one_question_at_a_time_with_a_pause_between() {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
-        let (first, second, ()) = tokio::join!(
-            nodes.search("one", None),
-            nodes.search("two", None),
-            async {
-                let first = command(&mut laptop).await;
-                let id = first["job"].as_u64().unwrap();
-                nodes.deliver("laptop", FromNode::Ack { job: id });
-                // The second waits: nothing is sent while the first is out.
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                assert!(laptop.try_recv().is_err());
-                nodes.deliver("laptop", result(id, "One", None));
-                let answered = Instant::now();
-                let next = command(&mut laptop).await;
-                let waited = answered.elapsed();
-                assert!(waited >= GAP && waited < GAP + Duration::from_millis(GAP_SPREAD_MS));
-                let id = next["job"].as_u64().unwrap();
-                nodes.deliver("laptop", FromNode::Ack { job: id });
-                nodes.deliver("laptop", result(id, "Two", None));
-            }
-        );
+        let (first, second, ()) = tokio::join!(nodes.search("one"), nodes.search("two"), async {
+            let first = command(&mut laptop).await;
+            let id = first["job"].as_u64().unwrap();
+            nodes.deliver("laptop", FromNode::Ack { job: id });
+            // The second waits: nothing is sent while the first is out.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert!(laptop.try_recv().is_err());
+            nodes.deliver("laptop", result(id, "One", None));
+            let answered = Instant::now();
+            let next = command(&mut laptop).await;
+            let waited = answered.elapsed();
+            assert!(waited >= GAP && waited < GAP + Duration::from_millis(GAP_SPREAD_MS));
+            let id = next["job"].as_u64().unwrap();
+            nodes.deliver("laptop", FromNode::Ack { job: id });
+            nodes.deliver("laptop", result(id, "Two", None));
+        });
         assert!(first.is_ok() && second.is_ok());
     }
 
@@ -1864,21 +1786,17 @@ mod tests {
         let mut desktop = join(&nodes, "desktop");
         let mut laptop = join(&nodes, "laptop");
         let start = Instant::now();
-        let (one, two, ()) = tokio::join!(
-            nodes.search("one", None),
-            nodes.search("two", None),
-            async {
-                // Both are asked at once, one question each.
-                let first = command(&mut laptop).await;
-                let second = command(&mut desktop).await;
-                assert_eq!(start.elapsed(), Duration::ZERO);
-                for (id, node, text) in [(&first, "laptop", "One"), (&second, "desktop", "Two")] {
-                    let id = id["job"].as_u64().unwrap();
-                    nodes.deliver(node, FromNode::Ack { job: id });
-                    nodes.deliver(node, result(id, text, None));
-                }
+        let (one, two, ()) = tokio::join!(nodes.search("one"), nodes.search("two"), async {
+            // Both are asked at once, one question each.
+            let first = command(&mut laptop).await;
+            let second = command(&mut desktop).await;
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            for (id, node, text) in [(&first, "laptop", "One"), (&second, "desktop", "Two")] {
+                let id = id["job"].as_u64().unwrap();
+                nodes.deliver(node, FromNode::Ack { job: id });
+                nodes.deliver(node, result(id, text, None));
             }
-        );
+        });
         assert!(one.is_ok() && two.is_ok());
     }
 
@@ -1887,7 +1805,7 @@ mod tests {
         let nodes = Nodes::default();
         let mut laptop = join(&nodes, "laptop");
         let (_search, thread, ()) =
-            tokio::join!(nodes.search("q", None), nodes.reddit("abc", None), async {
+            tokio::join!(nodes.search("q"), nodes.reddit("abc", None), async {
                 let first = command(&mut laptop).await;
                 let second = command(&mut laptop).await;
                 let (search, reddit) = if first["type"] == "search" {
@@ -1952,10 +1870,6 @@ mod tests {
         assert_eq!(
             shaped("rust after:2025 before:2026-03-01").words,
             "rust after 2025 before 2026-03-01"
-        );
-        assert_eq!(
-            shaped("rust after:2025").after.as_deref(),
-            Some("2025-01-01")
         );
         assert_eq!(shaped("related:docs.rs").words, "similar to docs.rs");
 
@@ -2032,8 +1946,7 @@ mod tests {
                 "{query:?} -> {asked:?}"
             );
             shaped.sources(&["https://docs.rs/x".to_owned(), "not a url".to_owned()]);
-            let request = parallel_request(&query, false, None);
-            assert!(request["search_queries"].as_array().unwrap().len() <= 1);
+            assert!(parallel_request(&query)["input"].is_string());
         }
     }
 
@@ -2052,99 +1965,44 @@ mod tests {
     }
 
     #[test]
-    fn site_operators_become_parallel_settings() {
-        let request = parallel_request(
-            "rust async site:docs.rs/tokio -site:pinterest.com",
-            false,
-            None,
-        );
-        assert_eq!(request["search_queries"], json!(["rust async"]));
-        // Short enough to be its own keywords, so it is not also sent as the objective.
-        assert!(request.get("objective").is_none());
+    fn site_operators_become_parallel_filters() {
+        let request = parallel_request("rust async site:docs.rs/tokio -site:pinterest.com");
+        assert_eq!(request["input"], "rust async");
         assert_eq!(
-            request["advanced_settings"]["source_policy"],
-            json!({"include_domains":["docs.rs"],"exclude_domains":["pinterest.com","medium.com"]})
+            request["tools"][0]["filters"],
+            json!({"allowed_domains":["docs.rs"],"blocked_domains":["pinterest.com","medium.com"]})
         );
-        assert_eq!(request["mode"], "fast");
+        assert_eq!(request["reasoning"]["effort"], "low");
+        assert_eq!(request["instructions"], instructions());
+        assert_eq!(request["fetch_policy"]["max_age_seconds"], 600);
 
-        let request = parallel_request("plain question", false, None);
+        let request = parallel_request("plain question");
+        assert_eq!(request["input"], "plain question");
         assert_eq!(
-            request["advanced_settings"]["source_policy"],
-            json!({"exclude_domains":["medium.com"]})
+            request["tools"][0]["filters"],
+            json!({"blocked_domains":["medium.com"]})
         );
 
-        // A wildcard used to be refused with HTTP 422.
-        let request = parallel_request("jobs site:careers.* after:2026-01-01", false, None);
+        // A wildcard is not a domain, so nothing is filtered by it.
+        let request = parallel_request("jobs site:careers.* remote");
+        assert_eq!(request["input"], "jobs remote");
         assert_eq!(
-            request["advanced_settings"]["source_policy"],
-            json!({"exclude_domains":["medium.com"],"after_date":"2026-01-01"})
+            request["tools"][0]["filters"],
+            json!({"blocked_domains":["medium.com"]})
         );
+        // Only sites: the question is the sites.
+        assert_eq!(parallel_request("site:docs.rs")["input"], "docs.rs");
     }
 
     #[test]
-    fn a_long_question_is_the_objective_and_its_keywords_the_query() {
-        let question = "What is the best way to handle backpressure in tokio mpsc channels for a high volume logging pipeline?";
-        let request = parallel_request(question, false, None);
-        assert_eq!(request["objective"], question);
-        let keywords = request["search_queries"][0].as_str().unwrap();
-        assert_eq!(keywords, "best way handle backpressure tokio mpsc");
-        assert!(keywords.split_whitespace().count() <= 6);
-    }
-
-    #[test]
-    fn recent_sources_are_asked_for_in_words() {
-        assert!(answer_style(None).ends_with(" No filler, no follow-up questions.)"));
-        assert!(!answer_style(None).contains("Use only"));
-        assert!(answer_style(Some(1)).contains("in the last 1 day. No filler"));
-        assert!(answer_style(Some(2)).contains("in the last 2 days. No filler"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_node_hears_how_recent_the_sources_must_be() {
-        let nodes = Nodes::default();
-        let mut laptop = join(&nodes, "laptop");
-        let (answer, ()) = tokio::join!(nodes.search("rust news", Some(2)), async {
-            let message = command(&mut laptop).await;
-            assert_eq!(
-                message["query"],
-                format!("rust news{}", answer_style(Some(2)))
-            );
-            let id = message["job"].as_u64().unwrap();
-            nodes.deliver("laptop", FromNode::Ack { job: id });
-            nodes.deliver("laptop", result(id, "Hello", None));
-        });
-        assert!(answer.is_ok());
-    }
-
-    #[test]
-    fn a_limit_on_age_becomes_a_date() {
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
-        assert_eq!(cutoff(1, today), "2026-12-20");
-        assert_eq!(cutoff(2, today), "2026-12-19");
-        assert_eq!(cutoff(30, today), "2026-11-21");
-    }
-
-    #[test]
-    fn results_are_asked_for_with_more_care_and_a_date() {
-        let request = parallel_request("rust news", true, Some("2026-12-19"));
-        assert_eq!(request["mode"], "advanced");
-        assert_eq!(request["advanced_settings"]["max_results"], 10);
-        let policy =
-            |request: &Value| request["advanced_settings"]["source_policy"]["after_date"].clone();
-        assert_eq!(policy(&request), "2026-12-19");
-        // Of a date in the question and the limit on age, the later one counts.
-        let request = parallel_request("rust news after:2026-12-20", true, Some("2026-12-19"));
-        assert_eq!(policy(&request), "2026-12-20");
-        let request = parallel_request("rust news after:2026-12-01", false, Some("2026-12-19"));
-        assert_eq!(policy(&request), "2026-12-19");
-        // As a stand-in for an answer it stays small and fast.
-        assert_eq!(request["mode"], "fast");
-        assert_eq!(request["advanced_settings"]["max_results"], 6);
-        assert!(policy(&parallel_request("rust news", true, None)).is_null());
+    fn google_and_parallel_get_the_same_words() {
+        assert!(answer_style().ends_with(" No filler, no follow-up questions.)"));
+        assert!(answer_style().contains(RESEARCH));
+        assert!(!instructions().contains("Use only"));
     }
 
     #[tokio::test]
-    async fn parallel_gives_results_with_their_dates() {
+    async fn parallel_answers_like_google_with_numbered_sources() {
         use axum::{
             Json, Router,
             http::{HeaderMap, StatusCode},
@@ -2155,19 +2013,25 @@ mod tests {
         let log = seen.clone();
         let app = Router::new()
             .route(
-                "/v1/search",
+                "/v1/responses",
                 post(move |headers: HeaderMap, Json(body): Json<Value>| {
                     let log = log.clone();
                     async move {
-                        let key = headers["x-api-key"].to_str().unwrap().to_owned();
+                        let key = headers["authorization"].to_str().unwrap().to_owned();
                         *log.lock().unwrap() = Some((key, body));
-                        Json(
-                            json!({"results": [{"url": "https://example.com/a", "title": "A",
-                            "publish_date": "2026-12-20", "excerpts": ["One"]}]}),
-                        )
+                        Json(json!({"output": [
+                            {"type": "web_search_call", "action": {"type": "search"}},
+                            {"type": "message", "content": [{"type": "output_text",
+                                "text": " It is [A](https://example.com/a). ",
+                                "annotations": [
+                                    {"type": "url_citation", "url": "https://example.com/a"},
+                                    {"type": "url_citation", "url": "https://example.com/a"},
+                                    {"type": "url_citation", "url": "https://x.medium.com/b"},
+                                    {"type": "url_citation", "url": "https://example.com/c"}]}]}]}))
                     }
                 }),
             )
+            .route("/empty", post(|| async { Json(json!({"output": []})) }))
             .route(
                 "/fail",
                 post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
@@ -2176,50 +2040,38 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::new();
-        let url = format!("{base}/v1/search");
+        let url = format!("{base}/v1/responses");
 
-        let text = parallel(&http, &url, "secret", "rust news", Ask::Results, Some(2))
-            .await
-            .unwrap();
-        assert_eq!(text, "[1] A\nhttps://example.com/a · 2026-12-20\nOne");
-        let (key, body) = seen.lock().unwrap().take().unwrap();
-        assert_eq!(key, "secret");
-        assert_eq!(body["mode"], "advanced");
-        assert!(body["advanced_settings"]["source_policy"]["after_date"].is_string());
-
-        let error = |result: Result<String>| result.unwrap_err().to_string();
-        let reason = Ask::Fallback("no browser is connected");
-        assert_eq!(
-            error(parallel(&http, &url, "", "q", Ask::Results, None).await),
-            "Raw results need PARALLEL_API_KEY"
-        );
-        assert_eq!(
-            error(parallel(&http, &url, "", "q", reason, None).await),
-            "Search is unavailable: no browser is connected, and PARALLEL_API_KEY is not set"
-        );
-        let failing = format!("{base}/fail");
-        assert_eq!(
-            error(parallel(&http, &failing, "k", "q", Ask::Results, None).await),
-            "Parallel returned HTTP 500 Internal Server Error"
-        );
-        let reason = Ask::Fallback("no browser is connected");
-        assert_eq!(
-            error(parallel(&http, &failing, "k", "q", reason, None).await),
-            "Search failed: no browser is connected; Parallel returned HTTP 500 Internal Server Error"
-        );
-    }
-
-    #[test]
-    fn parallel_results_have_no_wrapper() {
-        let text = parallel_answer(&json!({"results":[
-            {"url":"https://example.com","title":"Example\n   page","publish_date":"2026-01-01","excerpts":["One"," Two "]},
-            {"url":"https://example.org","title":null,"excerpts":[]},
-        ]}))
+        let text = parallel(
+            &http,
+            &url,
+            "secret",
+            "rust news",
+            "no browser is connected",
+        )
+        .await
         .unwrap();
         assert_eq!(
             text,
-            "[1] Example page\nhttps://example.com · 2026-01-01\nOne\nTwo\n\n[2] \nhttps://example.org"
+            "It is [A](https://example.com/a).\n\n[1] https://example.com/a\n[2] https://example.com/c"
         );
-        assert!(parallel_answer(&json!({"results":[]})).is_err());
+        let (key, body) = seen.lock().unwrap().take().unwrap();
+        assert_eq!(key, "Bearer secret");
+        assert_eq!(body["model"], "parallel");
+
+        let error = |result: Result<String>| result.unwrap_err().to_string();
+        let reason = "no browser is connected";
+        assert_eq!(
+            error(parallel(&http, &url, "", "q", reason).await),
+            "Search is unavailable: no browser is connected, and PARALLEL_API_KEY is not set"
+        );
+        assert_eq!(
+            error(parallel(&http, &format!("{base}/fail"), "k", "q", reason).await),
+            "Search failed: no browser is connected; Parallel returned HTTP 500 Internal Server Error"
+        );
+        assert_eq!(
+            error(parallel(&http, &format!("{base}/empty"), "k", "q", reason).await),
+            "Parallel gave no answer"
+        );
     }
 }

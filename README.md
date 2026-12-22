@@ -8,23 +8,20 @@ A small Rust MCP server for web search and reading public pages. Search is answe
 
 ## Tools
 
-- `search` takes a question. When a browser is connected it returns the Google AI Mode answer with numbered source links. Otherwise it returns page excerpts from Parallel. The result says nothing about which answered; the request history in the dashboard does.
-  - `raw` skips Google and returns Parallel's results as they are: ten, each with its title, link, publish date when it has one, and the start of what the page says. It needs `PARALLEL_API_KEY`.
-  - `max_age_days` limits the age of the sources. Parallel gets it as a date. Google is asked in words, and said so when nothing recent had been published.
+- `search` takes a question. When a browser is connected it returns the Google AI Mode answer with numbered source links. Otherwise it returns Parallel's researched answer (its Responses API at low effort, given the same instructions) with numbered source links too. The result says nothing about which answered. Ask for recent sources in the question itself.
 - `fetch` takes a public URL and returns Markdown for web pages and supported documents (PDF, DOCX, XLSX, XLS, PPTX and IPYNB). Links in a page come out as absolute URLs, and an RSS, Atom or JSON feed comes out as one dated, linked line per entry with the start of its text.
   - `max_chars` and `offset` read a long page in parts. Asked for neither, `fetch` returns the whole page: how much of it to keep is for the client to decide. A part that is not the end says where to go on.
 
-SQLite keeps Google answers for six hours, Reddit pages for ten minutes and other pages for 30 minutes across restarts. Search cache entries distinguish case, internal whitespace and the age limit. Parallel results and failures are not cached.
+SQLite keeps Google answers for six hours, Reddit pages for ten minutes and other pages for 30 minutes across restarts. Search cache entries distinguish case and internal whitespace. Parallel answers and failures are not cached.
 
 ## Browsers
 
 Any number of browsers can connect to the server with the extension in [`extension/`](extension). A browser is asked one question at a time, a few seconds after the last, in a hidden frame: no tab or window opens. Each question ends with a request to research thoroughly, to be objective, not agreeable, and to link the primary source of each claim and date what it reports (`RESEARCH` in `src/search.rs`), which is why an answer can take a while.
 
-A search waits for a browser that is busy or resting, up to 4 minutes, rather than fall back at once. While it waits, the server sends a notification every 20 seconds, which keeps a proxy such as Cloudflare from cutting the reply after 100 seconds of silence. Set your MCP client's tool timeout to 6 minutes or more: that is the longest a search takes before Parallel answers. A client that gives up sooner also cancels the browser's work.
+A search waits for a browser that is busy or resting, up to 4 minutes, rather than fall back at once. While it waits, the server sends a notification every 20 seconds, which keeps a proxy such as Cloudflare from cutting the reply after 100 seconds of silence. Set your MCP client's tool timeout to 8 minutes or more: that is the longest a search takes, Parallel's answer included. A client that gives up sooner also cancels the browser's work.
 
 Parallel answers instead when:
 
-- the search asks for `raw` results,
 - no browser is connected,
 - every browser rests for longer than the search can wait (a usage limit rests one for 6 hours),
 - a browser does not confirm a question within 3 seconds (a sleeping laptop),
@@ -33,7 +30,7 @@ Parallel answers instead when:
 
 After a CAPTCHA a browser rests for a minute, then twice as long after each one in a row, up to 30 minutes, and the search that met it waits out the rest and asks again. Its next answer from Google, or solving the CAPTCHA, ends the rest: the extension icon shows `!` and its popup has a **Solve it** button, and a search that is waiting goes on at once.
 
-Search operators are what make Google doubt a browser: 41% of the searches with `site:` met a CAPTCHA in a week of use, against 3% of those without. So operators are turned into words before Google gets the question (`site:docs.rs tokio` asks for `docs.rs tokio`), and Parallel gets them as source settings.
+Search operators are what make Google doubt a browser: 41% of the searches with `site:` met a CAPTCHA in a week of use, against 3% of those without. So operators are turned into words before Google gets the question (`site:docs.rs tokio` asks for `docs.rs tokio`), and Parallel gets them as domain filters.
 
 The extension connects out to the server over a WebSocket, so the browser needs no open port.
 
