@@ -632,38 +632,6 @@ async fn pdf_text(body: Vec<u8>) -> Result<String> {
     }
     Ok(text.to_owned())
 }
-/// The part of a page asked for: from character `offset`, at most `max` characters long,
-/// and cut at the end of a line when one falls in the second half. A page that goes on
-/// says where. Asked for nothing in particular it is returned whole, so whoever receives
-/// it decides how much of it to keep.
-pub fn window(page: &str, offset: usize, max: Option<usize>) -> Result<String> {
-    if offset == 0 && max.is_none() {
-        return Ok(page.to_owned());
-    }
-    ensure!(max != Some(0), "Use max_chars of 1 or more");
-    let total = page.chars().count();
-    ensure!(
-        offset == 0 || offset < total,
-        "The offset is past the end: the page has {total} characters"
-    );
-    let at = |n: usize| page.char_indices().nth(n).map_or(page.len(), |(i, _)| i);
-    let from = at(offset);
-    let mut end = max.map_or(total, |m| offset.saturating_add(m).min(total));
-    let mut part = &page[from..at(end)];
-    if end < total
-        && let Some(line) = part.rfind('\n').filter(|&i| i >= part.len() / 2)
-    {
-        part = &part[..=line];
-        end = offset + part.chars().count();
-    }
-    let mut text = part.to_owned();
-    if end < total {
-        text.truncate(text.trim_end().len());
-        text.push_str(&format!("\n\n[Continue with offset {end} of {total}.]"));
-    }
-    Ok(text)
-}
-
 /// Links to a place on the same page (`[§](#examples)`, `[name](#method.name)`) lead
 /// nowhere once the page is text, so only their words stay.
 pub fn without_anchors(text: &str) -> String {
@@ -813,7 +781,6 @@ async fn markdown(html: String, base: &Url) -> Result<String> {
 mod tests {
     use super::{
         Reader, Unreadable, document, file_kind, is_answer, is_page, markdown, pdf_text, sniff,
-        window,
     };
     use axum::{
         Json, Router,
@@ -1190,64 +1157,6 @@ mod tests {
         // A picture, or nothing at all, is no link.
         for unwanted in ["\\&", "&#10;", "A title", "story", "blank", "caption"] {
             assert!(!text.contains(unwanted), "{unwanted:?} is in {text:?}");
-        }
-    }
-
-    #[test]
-    fn a_page_is_read_in_windows() {
-        let page = "alpha\nbravo\ncharlie\ndelta\n";
-        assert_eq!(window(page, 0, None).unwrap(), page);
-        // A window ends where a line does, and says where the next begins.
-        assert_eq!(
-            window(page, 0, Some(15)).unwrap(),
-            "alpha\nbravo\n\n[Continue with offset 12 of 26.]"
-        );
-        assert_eq!(window(page, 12, Some(15)).unwrap(), "charlie\ndelta\n");
-        // Without a line break in its second half, it ends where it must.
-        assert_eq!(
-            window("abcdefghij\nk", 0, Some(5)).unwrap(),
-            "abcde\n\n[Continue with offset 5 of 12.]"
-        );
-        assert!(
-            window(page, 40, None)
-                .unwrap_err()
-                .to_string()
-                .contains("past the end")
-        );
-        assert!(window(page, 26, None).is_err());
-        assert!(
-            window(page, 0, Some(0))
-                .unwrap_err()
-                .to_string()
-                .contains("max_chars")
-        );
-        assert_eq!(window("", 0, Some(5)).unwrap(), "");
-    }
-
-    #[test]
-    fn windows_together_are_the_page() {
-        let page: String = (0..60)
-            .map(|i| format!("line {i} héllo wörld 日本語\n"))
-            .collect();
-        let chars: Vec<char> = page.chars().collect();
-        for size in [1, 7, 40, 100, 1000] {
-            let mut offset = 0;
-            loop {
-                let part = window(&page, offset, Some(size)).unwrap();
-                let Some((body, footer)) = part.split_once("\n\n[Continue with offset ") else {
-                    let rest: String = chars[offset..].iter().collect();
-                    assert_eq!(part, rest, "last window at {offset} of size {size}");
-                    break;
-                };
-                let next: usize = footer.split(' ').next().unwrap().parse().unwrap();
-                assert!(
-                    next > offset && next - offset <= size,
-                    "{offset} -> {next} by {size}"
-                );
-                let taken: String = chars[offset..next].iter().collect();
-                assert_eq!(body, taken.trim_end(), "window at {offset} of size {size}");
-                offset = next;
-            }
         }
     }
 
