@@ -88,7 +88,7 @@ impl App {
         // Preserve literal text and operators such as uppercase OR.
         let google = self
             .results
-            .get_or_load("answer-v2", &[query], SEARCH_TTL, self.nodes.search(query))
+            .get_or_load("answer-v3", &[query], SEARCH_TTL, self.nodes.search(query))
             .await;
         let (source, text) = match google {
             Ok(Answer { text, .. }) => ("google", text),
@@ -663,7 +663,7 @@ mod tests {
         let query = r#"a OR "two  words""#;
         let _: Answer = app
             .results
-            .get_or_load("answer-v2", &[query], SEARCH_TTL, async {
+            .get_or_load("answer-v3", &[query], SEARCH_TTL, async {
                 Ok(Answer {
                     text: "cached".into(),
                     node: "browser".into(),

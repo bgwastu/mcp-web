@@ -20,8 +20,8 @@
   const MAX_WAIT = 75000;
   const POLL = 500;
   // Without Google's "finished" sign, how long the text must stay unchanged.
-  // Google can pause for a few seconds in the middle of an answer.
-  const STABLE = 6000;
+  // AI Mode can pause for 15+ seconds after its intro while researching.
+  const STABLE = 40000;
   const QUOTA = [
     /\byou(?:['`’]ve| have)\s+reached\s+(?:your\s+)?(?:daily\s+)?(?:usage\s+)?limit\b/i,
     /\b(?:daily\s+)?(?:usage\s+)?limit\s+(?:has\s+been\s+)?reached\b/i,
